@@ -89,6 +89,13 @@ typedef struct InProgressIO
 	ReadBuffersOperation op;
 } InProgressIO;
 
+/* The values are used to step through block numbers. */
+typedef enum ReadStreamDirection
+{
+	READ_STREAM_BACKWARD = -1,
+	READ_STREAM_FORWARD = 1
+} ReadStreamDirection;
+
 /*
  * State for managing a stream of reads.
  */
@@ -144,9 +151,10 @@ struct ReadStream
 	BlockNumber seq_blocknum;
 	BlockNumber seq_until_processed;
 
-	/* The read operation we are currently preparing. */
+	/* The pending read, in callback order in either direction. */
 	BlockNumber pending_read_blocknum;
 	int16		pending_read_nblocks;
+	ReadStreamDirection pending_read_direction;
 
 	/* Space for buffers and optional per-buffer private data. */
 	size_t		per_buffer_data_size;
@@ -332,6 +340,8 @@ read_stream_start_pending_read(ReadStream *stream)
 	/* This should only be called with a pending read. */
 	Assert(stream->pending_read_nblocks > 0);
 	Assert(stream->pending_read_nblocks <= stream->io_combine_limit);
+	Assert(stream->pending_read_direction == READ_STREAM_FORWARD ||
+		   stream->pending_read_direction == READ_STREAM_BACKWARD);
 
 	/* We had better not exceed the per-stream buffer limit with this read. */
 	Assert(stream->pinned_buffers + stream->pending_read_nblocks <=
@@ -352,7 +362,7 @@ read_stream_start_pending_read(ReadStream *stream)
 	Assert(stream->forwarded_buffers <= stream->pending_read_nblocks);
 	for (int i = 0; i < stream->forwarded_buffers; ++i)
 		Assert(BufferGetBlockNumber(stream->buffers[stream->next_buffer_index + i]) ==
-			   stream->pending_read_blocknum + i);
+			   stream->pending_read_blocknum + i * stream->pending_read_direction);
 
 	/*
 	 * Check that we've cleared the queue/overflow entries corresponding to
@@ -366,9 +376,12 @@ read_stream_start_pending_read(ReadStream *stream)
 
 	/* Do we need to issue read-ahead advice? */
 	flags = stream->read_buffers_flags;
+	if (stream->pending_read_direction == READ_STREAM_BACKWARD)
+		flags |= READ_BUFFERS_BACKWARD;
 	if (stream->advice_enabled)
 	{
-		if (stream->pending_read_blocknum == stream->seq_blocknum)
+		if (stream->pending_read_direction == READ_STREAM_FORWARD &&
+			stream->pending_read_blocknum == stream->seq_blocknum)
 		{
 			/*
 			 * Sequential:  Issue advice until the preadv() calls have caught
@@ -498,7 +511,8 @@ read_stream_start_pending_read(ReadStream *stream)
 			stream->next_io_index = 0;
 		Assert(stream->ios_in_progress < stream->max_ios);
 		stream->ios_in_progress++;
-		stream->seq_blocknum = stream->pending_read_blocknum + nblocks;
+		stream->seq_blocknum = (flags & READ_BUFFERS_BACKWARD) ?
+			InvalidBlockNumber : stream->pending_read_blocknum + nblocks;
 
 		/* update I/O stats */
 		read_stream_count_io(stream, nblocks, stream->ios_in_progress);
@@ -542,7 +556,7 @@ read_stream_start_pending_read(ReadStream *stream)
 	stream->next_buffer_index = buffer_index;
 
 	/* Adjust the pending read to cover the remaining portion, if any. */
-	stream->pending_read_blocknum += nblocks;
+	stream->pending_read_blocknum += nblocks * stream->pending_read_direction;
 	stream->pending_read_nblocks -= nblocks;
 
 	return true;
@@ -699,12 +713,21 @@ read_stream_look_ahead(ReadStream *stream)
 			break;
 		}
 
-		/* Can we merge it with the pending read? */
-		if (stream->pending_read_nblocks > 0 &&
-			stream->pending_read_blocknum + stream->pending_read_nblocks == blocknum)
+		/* A single pending block can start a run in either direction. */
+		if (stream->pending_read_nblocks > 0)
 		{
-			stream->pending_read_nblocks++;
-			continue;
+			BlockNumber first = stream->pending_read_blocknum;
+			ReadStreamDirection direction = stream->pending_read_direction;
+
+			if (stream->pending_read_nblocks == 1)
+				direction = blocknum < first ? READ_STREAM_BACKWARD :
+					READ_STREAM_FORWARD;
+			if (first + stream->pending_read_nblocks * direction == blocknum)
+			{
+				stream->pending_read_direction = direction;
+				stream->pending_read_nblocks++;
+				continue;
+			}
 		}
 
 		/* We have to start the pending read before we can build another. */
@@ -724,6 +747,7 @@ read_stream_look_ahead(ReadStream *stream)
 		/* This is the start of a new pending read. */
 		stream->pending_read_blocknum = blocknum;
 		stream->pending_read_nblocks = 1;
+		stream->pending_read_direction = READ_STREAM_FORWARD;
 	}
 
 	/*
