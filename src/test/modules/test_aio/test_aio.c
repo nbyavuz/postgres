@@ -20,6 +20,7 @@
 
 #include "access/relation.h"
 #include "catalog/pg_type.h"
+#include "executor/instrument_node.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "storage/aio.h"
@@ -843,10 +844,22 @@ read_stream_for_blocks_cb(ReadStream *stream,
 						  void *per_buffer_data)
 {
 	BlocksReadStreamData *stream_data = callback_private_data;
+	BlockNumber blocknum;
 
 	if (stream_data->curblock >= stream_data->nblocks)
 		return InvalidBlockNumber;
-	return stream_data->blocks[stream_data->curblock++];
+
+	blocknum = stream_data->blocks[stream_data->curblock++];
+
+	/*
+	 * Stash the block number in the per-buffer data so that
+	 * read_stream_for_blocks() can verify that each buffer is handed back
+	 * paired with the per-buffer data the callback populated for it.
+	 */
+	if (per_buffer_data)
+		*((BlockNumber *) per_buffer_data) = blocknum;
+
+	return blocknum;
 }
 
 PG_FUNCTION_INFO_V1(read_stream_for_blocks);
@@ -855,6 +868,13 @@ read_stream_for_blocks(PG_FUNCTION_ARGS)
 {
 	Oid			relid = PG_GETARG_OID(0);
 	ArrayType  *blocksarray = PG_GETARG_ARRAYTYPE_P(1);
+	bool		check_per_buffer_data = PG_GETARG_BOOL(2);
+	int			skip_data_at = PG_GETARG_INT32(3);
+	int			hold_pins = PG_GETARG_INT32(4);
+	bool		first_only = PG_GETARG_BOOL(6);
+	int			flags = READ_STREAM_FULL;
+	Buffer	   *held_buffers = NULL;
+	IOStats		stats = {0};
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	Relation	rel;
 	BlocksReadStreamData stream_data;
@@ -878,22 +898,63 @@ read_stream_for_blocks(PG_FUNCTION_ARGS)
 
 	rel = relation_open(relid, AccessShareLock);
 
-	stream = read_stream_begin_relation(READ_STREAM_FULL,
+	/* Keep pins on the first hold_pins blocks while consuming the stream. */
+	if (hold_pins < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("number of pins to hold must not be negative")));
+	if (hold_pins > 0)
+	{
+		uint32		available = RelationUsesLocalBuffers(rel) ?
+			GetAdditionalLocalPinLimit() : GetAdditionalPinLimit();
+
+		if (hold_pins > available || hold_pins > RelationGetNumberOfBlocks(rel))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("number of pins to hold is out of range")));
+		held_buffers = palloc_array(Buffer, hold_pins);
+		for (int i = 0; i < hold_pins; i++)
+			held_buffers[i] = ReadBuffer(rel, i);
+	}
+
+	if (PG_GETARG_BOOL(5))		/* use_batching */
+		flags |= READ_STREAM_USE_BATCHING;
+
+	/*
+	 * When asked to check per-buffer data, request room for one block number
+	 * per buffer. The callback stores each emitted block number there so we
+	 * can verify below that the stream hands every buffer back paired with
+	 * the per-buffer data the callback populated for it.
+	 */
+	stream = read_stream_begin_relation(flags,
 										NULL,
 										rel,
 										MAIN_FORKNUM,
 										read_stream_for_blocks_cb,
 										&stream_data,
-										0);
+										check_per_buffer_data ?
+										sizeof(BlockNumber) : 0);
+	read_stream_enable_stats(stream, &stats);
 
 	for (int i = 0; i < stream_data.nblocks; i++)
 	{
-		Buffer		buf = read_stream_next_buffer(stream, NULL);
+		bool		want_data = check_per_buffer_data && i != skip_data_at;
+		void	   *per_buffer_data = NULL;
+		Buffer		buf = read_stream_next_buffer(stream,
+												  want_data ? &per_buffer_data : NULL);
 		Datum		values[3] = {0};
 		bool		nulls[3] = {0};
 
 		if (!BufferIsValid(buf))
 			elog(ERROR, "read_stream_next_buffer() call %d is unexpectedly invalid", i);
+
+		if (want_data)
+		{
+			if (*((BlockNumber *) per_buffer_data) != BufferGetBlockNumber(buf))
+				elog(ERROR, "read_stream_next_buffer() call %d paired block %u with per-buffer data for block %u",
+					 i, BufferGetBlockNumber(buf),
+					 *((BlockNumber *) per_buffer_data));
+		}
 
 		values[0] = Int32GetDatum(i);
 		values[1] = UInt32GetDatum(BufferGetBlockNumber(buf));
@@ -902,13 +963,27 @@ read_stream_for_blocks(PG_FUNCTION_ARGS)
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
 
 		ReleaseBuffer(buf);
+		if (first_only)
+		{
+			/* Let the test distinguish a wait here from one during cleanup. */
+			elog(DEBUG1, "read stream: returned first buffer");
+			break;
+		}
 	}
 
-	if (read_stream_next_buffer(stream, NULL) != InvalidBuffer)
+	if (!first_only && read_stream_next_buffer(stream, NULL) != InvalidBuffer)
 		elog(ERROR, "read_stream_next_buffer() call %d is unexpectedly valid",
 			 stream_data.nblocks);
 
 	read_stream_end(stream);
+	elog(DEBUG1, "read stream: total distance " UINT64_FORMAT ", maximum distance %d, "
+		 "blocks read " UINT64_FORMAT ", I/O requests " UINT64_FORMAT,
+		 stats.distance_sum, stats.distance_max, stats.io_nblocks, stats.io_count);
+
+	for (int i = 0; i < hold_pins; i++)
+		ReleaseBuffer(held_buffers[i]);
+	if (held_buffers)
+		pfree(held_buffers);
 
 	relation_close(rel, NoLock);
 
