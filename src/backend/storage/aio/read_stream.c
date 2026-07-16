@@ -90,6 +90,16 @@ typedef struct InProgressIO
 } InProgressIO;
 
 /*
+ * A range of buffers in the queue that must be returned to the caller in
+ * reverse order, to support backward scans.
+ */
+typedef struct ReadStreamReverseRange
+{
+	int16		buffer_index;
+	int16		nblocks;
+} ReadStreamReverseRange;
+
+/*
  * State for managing a stream of reads.
  */
 struct ReadStream
@@ -147,10 +157,23 @@ struct ReadStream
 	/* The read operation we are currently preparing. */
 	BlockNumber pending_read_blocknum;
 	int16		pending_read_nblocks;
+	bool		pending_read_reverse;
 
 	/* Space for buffers and optional per-buffer private data. */
 	size_t		per_buffer_data_size;
 	void	   *per_buffer_data;
+
+	/* Queue of block ranges that need to be reversed before returning. */
+	ReadStreamReverseRange *reverse_ranges;
+	int16		reverse_ranges_size;
+	int16		reverse_ranges_count;
+	int16		oldest_reverse_range_index;
+	int16		next_reverse_range_index;
+
+	/* Cursor for blocks being returned from the queue in reverse order. */
+	int16		reverse_buffer_count;
+	int16		reverse_buffer_index;
+	int16		reverse_pbd_index;
 
 	/* Read operations that have been started but not waited for yet. */
 	InProgressIO *ios;
@@ -164,6 +187,8 @@ struct ReadStream
 	int16		next_buffer_index;	/* Index of next buffer to pin */
 	Buffer		buffers[FLEXIBLE_ARRAY_MEMBER];
 };
+
+static void read_stream_wait_oldest_io(ReadStream *stream);
 
 /*
  * Return a pointer to the per-buffer data by index.
@@ -344,11 +369,11 @@ read_stream_check_buffer_range(ReadStream *stream, BlockNumber blocknum,
  * buffer manager.  It may split the read and forward pins to the next call.
  */
 static int
-read_stream_start_read(ReadStream *stream, BlockNumber blocknum, int nblocks,
-					   int flags)
+read_stream_start_read(ReadStream *stream, BlockNumber blocknum, int nblocks)
 {
 	bool		need_wait;
 	int			requested_nblocks;
+	int			flags;
 	int			forwarded;
 	int16		io_index;
 	int16		overflow;
@@ -357,6 +382,33 @@ read_stream_start_read(ReadStream *stream, BlockNumber blocknum, int nblocks,
 	Assert(nblocks > 0 && nblocks <= stream->io_combine_limit);
 	Assert(stream->pinned_buffers + nblocks <= stream->max_pinned_buffers);
 	Assert(stream->ios_in_progress < stream->max_ios);
+
+	/* Do we need to issue read-ahead advice? */
+	flags = stream->read_buffers_flags;
+	if (stream->advice_enabled)
+	{
+		if (blocknum == stream->seq_blocknum)
+		{
+			/*
+			 * Sequential:  Issue advice until the preadv() calls have caught
+			 * up with the first advice issued for this sequential region, and
+			 * then stay out of the way of the kernel's own read-ahead.
+			 */
+			if (stream->seq_until_processed != InvalidBlockNumber)
+				flags |= READ_BUFFERS_ISSUE_ADVICE;
+		}
+		else
+		{
+			/*
+			 * Random jump:  Note the starting location of a new potential
+			 * sequential region and start issuing advice.  Skip it this time
+			 * if the preadv() follows immediately, eg first block in stream.
+			 */
+			stream->seq_until_processed = blocknum;
+			if (stream->pinned_buffers > 0)
+				flags |= READ_BUFFERS_ISSUE_ADVICE;
+		}
+	}
 
 	/*
 	 * We say how many blocks we want to read, but it may be smaller on return
@@ -487,7 +539,6 @@ read_stream_start_pending_read(ReadStream *stream)
 	int			nblocks = stream->pending_read_nblocks;
 	BlockNumber blocknum = stream->pending_read_blocknum;
 	int			buffer_limit;
-	int			flags;
 
 	/* This should only be called with a pending read. */
 	Assert(nblocks > 0);
@@ -499,33 +550,6 @@ read_stream_start_pending_read(ReadStream *stream)
 #ifdef USE_ASSERT_CHECKING
 	read_stream_check_buffer_range(stream, blocknum, nblocks);
 #endif
-
-	/* Do we need to issue read-ahead advice? */
-	flags = stream->read_buffers_flags;
-	if (stream->advice_enabled)
-	{
-		if (blocknum == stream->seq_blocknum)
-		{
-			/*
-			 * Sequential:  Issue advice until the preadv() calls have caught
-			 * up with the first advice issued for this sequential region, and
-			 * then stay out of the way of the kernel's own read-ahead.
-			 */
-			if (stream->seq_until_processed != InvalidBlockNumber)
-				flags |= READ_BUFFERS_ISSUE_ADVICE;
-		}
-		else
-		{
-			/*
-			 * Random jump:  Note the starting location of a new potential
-			 * sequential region and start issuing advice.  Skip it this time
-			 * if the preadv() follows immediately, eg first block in stream.
-			 */
-			stream->seq_until_processed = blocknum;
-			if (stream->pinned_buffers > 0)
-				flags |= READ_BUFFERS_ISSUE_ADVICE;
-		}
-	}
 
 	/*
 	 * How many more buffers is this backend allowed?
@@ -566,11 +590,81 @@ read_stream_start_pending_read(ReadStream *stream)
 		nblocks = buffer_limit;
 	}
 
-	nblocks = read_stream_start_read(stream, blocknum, nblocks, flags);
+	/*
+	 * Take blocks in callback order.  For a descending run that doesn't fit,
+	 * this means reading the high end first and leaving the low end pending.
+	 * Finish pinning this subrange before calling the callback again, even if
+	 * the buffer manager splits it across several I/Os.
+	 */
+	if (stream->pending_read_reverse)
+	{
+		/* Forwarded pins would tie us to the low end of the pending run. */
+		Assert(stream->forwarded_buffers == 0);
 
-	/* Adjust the pending read to cover the remaining portion, if any. */
-	stream->pending_read_blocknum += nblocks;
-	stream->pending_read_nblocks -= nblocks;
+		/*
+		 * For example, if the callback requested 39 down to 32 and we have
+		 * room for 3 pins, leave 5 blocks pending at 32.  The read starts at
+		 * 32 + 5 = 37, so it includes 39, the first block needed.
+		 */
+		stream->pending_read_nblocks -= nblocks;
+		blocknum += stream->pending_read_nblocks;
+
+		/*
+		 * Remember the first queue slot before pinning advances
+		 * next_buffer_index.  The consumer walks the whole range backwards,
+		 * even if several reads fill it.  A single slot needs no reversal.
+		 */
+		if (nblocks > 1)
+		{
+			ReadStreamReverseRange *range =
+				&stream->reverse_ranges[stream->next_reverse_range_index];
+
+			range->buffer_index = stream->next_buffer_index;
+			range->nblocks = nblocks;
+			if (++stream->next_reverse_range_index == stream->reverse_ranges_size)
+				stream->next_reverse_range_index = 0;
+			stream->reverse_ranges_count++;
+			Assert(stream->reverse_ranges_count <= stream->reverse_ranges_size);
+		}
+
+		/*
+		 * Each call accepts an ascending prefix and may forward pins for the
+		 * next call.  We only wait here to free an I/O slot; the consumer
+		 * waits for any remaining I/O before returning the highest block.
+		 */
+		while (nblocks > 0)
+		{
+			int			accepted;
+
+			if (stream->ios_in_progress == stream->max_ios)
+			{
+				/*
+				 * Leave batch mode for the wait.  Submitting staged I/O alone
+				 * isn't enough: WaitReadBuffers() may retry a partial read.
+				 */
+				if (stream->batch_mode)
+					pgaio_exit_batchmode();
+				read_stream_wait_oldest_io(stream);
+				if (stream->batch_mode)
+					pgaio_enter_batchmode();
+			}
+			accepted = read_stream_start_read(stream, blocknum, nblocks);
+			blocknum += accepted;
+			nblocks -= accepted;
+#ifdef USE_ASSERT_CHECKING
+			if (nblocks > 0)
+				read_stream_check_buffer_range(stream, blocknum, nblocks);
+#endif
+		}
+	}
+	else
+	{
+		nblocks = read_stream_start_read(stream, blocknum, nblocks);
+
+		/* Adjust the pending read to cover the remaining portion, if any. */
+		stream->pending_read_blocknum += nblocks;
+		stream->pending_read_nblocks -= nblocks;
+	}
 
 	return true;
 }
@@ -726,12 +820,51 @@ read_stream_look_ahead(ReadStream *stream)
 			break;
 		}
 
-		/* Can we merge it with the pending read? */
-		if (stream->pending_read_nblocks > 0 &&
-			stream->pending_read_blocknum + stream->pending_read_nblocks == blocknum)
+		/*
+		 * Can we combine this block with the pending read?
+		 *
+		 * pending_read_blocknum always tracks the lowest block number in the
+		 * pending read.  For reverse-direction reads we decrement it when
+		 * prepending, so that StartReadBuffers() can always start from the
+		 * lowest block number and read forward to disk; the resulting buffers
+		 * are then returned to the caller in reverse order.
+		 */
+		if (stream->pending_read_nblocks > 0)
 		{
-			stream->pending_read_nblocks++;
-			continue;
+			if (blocknum == stream->pending_read_blocknum + stream->pending_read_nblocks)
+			{
+				/* Append block number. */
+				if (stream->pending_read_nblocks == 1)
+					stream->pending_read_reverse = false;
+				if (!stream->pending_read_reverse)
+				{
+					stream->pending_read_nblocks++;
+					continue;
+				}
+			}
+			else if (blocknum + 1 == stream->pending_read_blocknum &&
+					 stream->forwarded_buffers == 0)
+			{
+				/*
+				 * Prepend block number.
+				 *
+				 * We must not prepend while there are forwarded buffers:
+				 * those buffers are already pinned in the queue starting at
+				 * next_buffer_index and correspond to pending_read_blocknum
+				 * and the blocks above it.  Decrementing
+				 * pending_read_blocknum here would break that correspondence,
+				 * so we instead fall through and start the pending read
+				 * first.
+				 */
+				if (stream->pending_read_nblocks == 1)
+					stream->pending_read_reverse = true;
+				if (stream->pending_read_reverse)
+				{
+					stream->pending_read_nblocks++;
+					stream->pending_read_blocknum--;
+					continue;
+				}
+			}
 		}
 
 		/* We have to start the pending read before we can build another. */
@@ -751,6 +884,7 @@ read_stream_look_ahead(ReadStream *stream)
 		/* This is the start of a new pending read. */
 		stream->pending_read_blocknum = blocknum;
 		stream->pending_read_nblocks = 1;
+		stream->pending_read_reverse = false;
 	}
 
 	/*
@@ -904,12 +1038,16 @@ read_stream_begin_impl(int flags,
 	size = offsetof(ReadStream, buffers);
 	size += sizeof(Buffer) * (queue_size + queue_overflow);
 	size += sizeof(InProgressIO) * Max(1, max_ios);
+	size += sizeof(ReadStreamReverseRange) * (queue_size / 2);
 	size += per_buffer_data_size * queue_size;
-	size += MAXIMUM_ALIGNOF * 2;
+	size += MAXIMUM_ALIGNOF * 3;
 	stream = (ReadStream *) palloc(size);
 	memset(stream, 0, offsetof(ReadStream, buffers));
-	stream->ios = (InProgressIO *)
+	stream->reverse_ranges_size = queue_size / 2;
+	stream->reverse_ranges = (ReadStreamReverseRange *)
 		MAXALIGN(&stream->buffers[queue_size + queue_overflow]);
+	stream->ios = (InProgressIO *)
+		MAXALIGN(&stream->reverse_ranges[stream->reverse_ranges_size]);
 	if (per_buffer_data_size > 0)
 		stream->per_buffer_data = (void *)
 			MAXALIGN(&stream->ios[Max(1, max_ios)]);
@@ -961,6 +1099,7 @@ read_stream_begin_impl(int flags,
 	stream->seq_until_processed = InvalidBlockNumber;
 	stream->temporary = SmgrIsTemp(smgr);
 	stream->distance_decay_holdoff = 0;
+	stream->pending_read_reverse = false;
 
 	/*
 	 * Skip the initial ramp-up phase if the caller says we're going to be
@@ -1047,7 +1186,8 @@ read_stream_begin_smgr_relation(int flags,
 }
 
 /*
- * Finish the oldest I/O and update look-ahead.  The buffers stay pinned.
+ * Finish the oldest I/O and update look-ahead, whether we're about to return
+ * its buffers or just need its I/O slot.  The buffers stay pinned.
  */
 static void
 read_stream_wait_oldest_io(ReadStream *stream)
@@ -1174,13 +1314,13 @@ read_stream_advance_oldest_buffer(ReadStream *stream)
 /* Transfer a ready buffer and its per-buffer data to the caller. */
 static inline Buffer
 read_stream_take_buffer(ReadStream *stream, int16 buffer_index,
-						void **per_buffer_data)
+						int16 data_index, void **per_buffer_data)
 {
 	Buffer		buffer = stream->buffers[buffer_index];
 
 	Assert(BufferIsValid(buffer));
 	if (per_buffer_data)
-		*per_buffer_data = get_per_buffer_data(stream, buffer_index);
+		*per_buffer_data = get_per_buffer_data(stream, data_index);
 
 	/* Don't mistake this entry or its overflow copy for a forwarded pin. */
 	stream->buffers[buffer_index] = InvalidBuffer;
@@ -1190,12 +1330,13 @@ read_stream_take_buffer(ReadStream *stream, int16 buffer_index,
 #if defined(CLOBBER_FREED_MEMORY) || defined(USE_VALGRIND)
 
 	/*
-	 * The previous call's per-buffer data is no longer valid.  The spare
-	 * queue entry ensures that the previous slot is unoccupied.
+	 * The previous call's per-buffer data is no longer valid.  Metadata slots
+	 * follow callback order even when buffer slots are read backwards. The
+	 * spare queue entry ensures that the previous slot is unoccupied.
 	 */
 	if (stream->per_buffer_data)
 	{
-		int16		prev_index = buffer_index == 0 ? stream->queue_size - 1 : buffer_index - 1;
+		int16		prev_index = data_index == 0 ? stream->queue_size - 1 : data_index - 1;
 		void	   *prev_data = get_per_buffer_data(stream, prev_index);
 
 #ifdef CLOBBER_FREED_MEMORY
@@ -1215,6 +1356,52 @@ read_stream_take_buffer(ReadStream *stream, int16 buffer_index,
 }
 
 /*
+ * Return the next buffer of an in-progress reverse range.  The range was set
+ * up by read_stream_next_buffer() after waiting for all of its I/Os to
+ * complete; this helper walks the queue backwards over the range's buffer
+ * slots.
+ *
+ * The buffers were read forward from the lowest block, so they sit in the
+ * queue in ascending order and this cursor walks them back down.  The
+ * per-buffer data, however, was populated by the callback in the order the
+ * blocks were emitted (descending), i.e. in ascending queue-slot order
+ * starting at the range's first slot.  We therefore hand out per-buffer data
+ * with a separate cursor that advances forward while the buffer cursor moves
+ * backward, so each buffer is paired with the data the callback stored for it.
+ *
+ * Count each pin as transferred when we hand it to the caller.  Defer
+ * look-ahead until the whole range has been consumed, since the freed slots
+ * are at the wrong end of the range for the producer to reuse.
+ */
+static Buffer
+read_stream_next_buffer_reverse(ReadStream *stream, void **per_buffer_data)
+{
+	Buffer		buffer;
+	int16		idx;
+
+	Assert(stream->reverse_buffer_count > 0);
+
+	idx = stream->reverse_buffer_index;
+	buffer = read_stream_take_buffer(stream, idx, stream->reverse_pbd_index,
+									 per_buffer_data);
+
+	/* Advance even if the caller didn't ask for this buffer's data. */
+	if (++stream->reverse_pbd_index == stream->queue_size)
+		stream->reverse_pbd_index = 0;
+
+	/* Walk reverse cursor backwards, with wrap-around. */
+	if (idx == 0)
+		stream->reverse_buffer_index = stream->queue_size - 1;
+	else
+		stream->reverse_buffer_index = idx - 1;
+
+	if (--stream->reverse_buffer_count == 0)
+		read_stream_look_ahead(stream);
+
+	return buffer;
+}
+
+/*
  * Pull one pinned buffer out of a stream.  Each call returns successive
  * blocks in the order specified by the callback.  If per_buffer_data_size was
  * set to a non-zero size, *per_buffer_data receives a pointer to the extra
@@ -1228,6 +1415,13 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 {
 	Buffer		buffer;
 	int16		oldest_buffer_index;
+
+	/*
+	 * If we are in the middle of streaming a reversed range back to the
+	 * caller, just return the next buffer from the reverse cursor.
+	 */
+	if (unlikely(stream->reverse_buffer_count > 0))
+		return read_stream_next_buffer_reverse(stream, per_buffer_data);
 
 #ifndef READ_STREAM_DISABLE_FAST_PATH
 
@@ -1368,8 +1562,62 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 	oldest_buffer_index = stream->oldest_buffer_index;
 	Assert(oldest_buffer_index >= 0 &&
 		   oldest_buffer_index < stream->queue_size);
+
+	/*
+	 * Is this the start of a range that needs to be returned in reverse
+	 * order?  If so, wait for the I/O for every buffer in the range to
+	 * complete, then set up the reverse cursor and stream the buffers back
+	 * out in reverse order.
+	 *
+	 * We send block numbers to the lower layers in forward order even for
+	 * reverse scans, so the underlying I/O is always a simple forward read.
+	 * The reversal happens only when we hand the buffers back to the caller.
+	 */
+	if (unlikely(stream->reverse_ranges_count > 0 &&
+				 stream->reverse_ranges[stream->oldest_reverse_range_index].buffer_index ==
+				 oldest_buffer_index))
+	{
+		int16		nblocks;
+		int32		last_idx;
+
+		nblocks = stream->reverse_ranges[stream->oldest_reverse_range_index].nblocks;
+		Assert(nblocks > 1);
+
+		/* Wait for I/O for every buffer in the range to be finished. */
+		for (int i = 0; i < nblocks; i++)
+		{
+			read_stream_wait_oldest_buffer(stream);
+			read_stream_advance_oldest_buffer(stream);
+		}
+
+		/*
+		 * The last buffer in the range will be streamed first, walking the
+		 * buffer cursor backwards.  The per-buffer data was populated in
+		 * emission (descending) order starting at the range's first slot, so
+		 * its cursor starts there and walks forwards; see
+		 * read_stream_next_buffer_reverse().
+		 */
+		last_idx = (int32) oldest_buffer_index + nblocks - 1;
+		if (last_idx >= stream->queue_size)
+			last_idx -= stream->queue_size;
+		Assert(last_idx >= 0 && last_idx < stream->queue_size);
+
+		stream->reverse_buffer_count = nblocks;
+		stream->reverse_buffer_index = (int16) last_idx;
+		stream->reverse_pbd_index = oldest_buffer_index;
+
+		/* Discard this range from the queue. */
+		if (++stream->oldest_reverse_range_index == stream->reverse_ranges_size)
+			stream->oldest_reverse_range_index = 0;
+		stream->reverse_ranges_count--;
+
+		return read_stream_next_buffer_reverse(stream, per_buffer_data);
+	}
+
+	/* Otherwise, return the oldest buffer in forward order. */
 	read_stream_wait_oldest_buffer(stream);
-	buffer = read_stream_take_buffer(stream, oldest_buffer_index, per_buffer_data);
+	buffer = read_stream_take_buffer(stream, oldest_buffer_index,
+									 oldest_buffer_index, per_buffer_data);
 	read_stream_advance_oldest_buffer(stream);
 
 	/* Prepare for the next call. */
@@ -1383,7 +1631,9 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 		stream->readahead_distance == 1 &&
 		stream->combine_distance == 1 &&
 		stream->pending_read_nblocks == 0 &&
-		stream->per_buffer_data_size == 0)
+		stream->per_buffer_data_size == 0 &&
+		stream->reverse_ranges_count == 0 &&
+		stream->reverse_buffer_count == 0)
 	{
 		/*
 		 * The fast path spins on one buffer entry repeatedly instead of
@@ -1514,6 +1764,15 @@ read_stream_reset(ReadStream *stream)
 	Assert(stream->forwarded_buffers == 0);
 	Assert(stream->pinned_buffers == 0);
 	Assert(stream->ios_in_progress == 0);
+	Assert(stream->reverse_ranges_count == 0);
+	Assert(stream->reverse_buffer_count == 0);
+
+	/* Reset reverse-range bookkeeping for the next round. */
+	stream->oldest_reverse_range_index = 0;
+	stream->next_reverse_range_index = 0;
+	stream->reverse_buffer_index = 0;
+	stream->reverse_pbd_index = 0;
+	stream->pending_read_reverse = false;
 
 	/* Start off assuming data is cached. */
 	stream->readahead_distance = 1;
