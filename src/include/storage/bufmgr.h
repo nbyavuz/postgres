@@ -126,6 +126,8 @@ typedef struct BufferManagerRelation
 #define READ_BUFFERS_IGNORE_CHECKSUM_FAILURES (1 << 2)
 /* IO will immediately be waited for */
 #define READ_BUFFERS_SYNCHRONOUSLY (1 << 3)
+/* Probe blocks in descending order; buffers[0] is the highest block. */
+#define READ_BUFFERS_BACKWARD (1 << 4)
 
 
 struct ReadBuffersOperation
@@ -143,10 +145,10 @@ struct ReadBuffersOperation
 	 * an actual read is required, and should not be modified.
 	 */
 	Buffer	   *buffers;
-	BlockNumber blocknum;
+	BlockNumber blocknum;		/* block number of buffers[0] */
 	uint16		flags;
 	int16		nblocks;
-	int16		nblocks_done;
+	int16		nblocks_done;	/* completed blocks in ascending disk order */
 	/* true if waiting on another backend's IO */
 	bool		foreign_io;
 	PgAioWaitRef io_wref;

@@ -649,7 +649,8 @@ static inline BufferDesc *BufferAlloc(SMgrRelation smgr,
 									  BlockNumber blockNum,
 									  BufferAccessStrategy strategy,
 									  bool *foundPtr, IOContext io_context);
-static bool AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress);
+static bool AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress,
+							 bool can_shorten);
 static void CheckReadBuffersOperation(ReadBuffersOperation *operation, bool is_complete);
 
 static pg_always_inline void TrackBufferHit(IOObject io_object,
@@ -1371,6 +1372,27 @@ ReadBuffer_common(Relation rel, SMgrRelation smgr, char smgr_persistence,
 	return buffer;
 }
 
+/*
+ * smgrmaxcombine() describes a read starting at its lowest block.  If a
+ * descending request spans a boundary, take the piece containing the first
+ * block the caller wants, not the piece starting at the lowest block.
+ */
+static int
+BackwardReadSizeLimit(ReadBuffersOperation *operation, BlockNumber highest,
+					  int nblocks)
+{
+	BlockNumber lowest = highest - (nblocks - 1);
+	uint32		limit;
+
+	while ((limit = smgrmaxcombine(operation->smgr, operation->forknum, lowest)) < (uint32) nblocks)
+	{
+		Assert(limit > 0);
+		lowest += limit;
+		nblocks -= limit;
+	}
+	return nblocks;
+}
+
 static pg_always_inline bool
 StartReadBuffersImpl(ReadBuffersOperation *operation,
 					 Buffer *buffers,
@@ -1381,6 +1403,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 {
 	int			actual_nblocks = *nblocks;
 	int			maxcombine = 0;
+	bool		backward = (flags & READ_BUFFERS_BACKWARD) != 0;
 	bool		did_start_io;
 	IOContext	io_context;
 	IOObject	io_object;
@@ -1388,6 +1411,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 	Assert(*nblocks == 1 || allow_forwarding);
 	Assert(*nblocks > 0);
 	Assert(*nblocks <= MAX_IO_COMBINE_LIMIT);
+	Assert(!backward || blockNum >= (BlockNumber) (*nblocks - 1));
 
 	/* see comments in ReadBuffer_common */
 	if (operation->rel && RELATION_IS_OTHER_TEMP(operation->rel))
@@ -1408,6 +1432,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 
 	for (int i = 0; i < actual_nblocks; ++i)
 	{
+		BlockNumber this_block = backward ? blockNum - i : blockNum + i;
 		bool		found;
 
 		if (allow_forwarding && buffers[i] != InvalidBuffer)
@@ -1421,7 +1446,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			 * an already pinned buffer back to us to handle the rest of the
 			 * operation.  It must continue at the expected block number.
 			 */
-			Assert(BufferGetBlockNumber(buffers[i]) == blockNum + i);
+			Assert(BufferGetBlockNumber(buffers[i]) == this_block);
 
 			/*
 			 * It might be an already valid buffer (a hit) that followed the
@@ -1452,7 +1477,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 										   operation->smgr,
 										   operation->persistence,
 										   operation->forknum,
-										   blockNum + i,
+										   this_block,
 										   operation->strategy,
 										   io_object, io_context,
 										   &found);
@@ -1479,6 +1504,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 				 */
 				operation->buffers = buffers;
 				operation->blocknum = blockNum;
+				operation->flags = flags;
 				operation->nblocks = 1;
 				operation->nblocks_done = 1;
 				CheckReadBuffersOperation(operation, true);
@@ -1506,9 +1532,11 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			 */
 			if (i == 0 && actual_nblocks > 1)
 			{
-				maxcombine = smgrmaxcombine(operation->smgr,
-											operation->forknum,
-											blockNum);
+				if (backward)
+					maxcombine = BackwardReadSizeLimit(operation, blockNum, actual_nblocks);
+				else
+					maxcombine = smgrmaxcombine(operation->smgr,
+												operation->forknum, blockNum);
 				if (unlikely(maxcombine < actual_nblocks))
 				{
 					elog(DEBUG2, "limiting nblocks at %u from %u to %u",
@@ -1558,7 +1586,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 		 * overall read size anymore, we need to retry until done in its
 		 * entirety or until failed.
 		 */
-		did_start_io = AsyncReadBuffers(operation, nblocks);
+		did_start_io = AsyncReadBuffers(operation, nblocks, true);
 
 		operation->nblocks = *nblocks;
 	}
@@ -1579,7 +1607,7 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 			 */
 			smgrprefetch(operation->smgr,
 						 operation->forknum,
-						 blockNum,
+						 backward ? blockNum - (actual_nblocks - 1) : blockNum,
 						 actual_nblocks);
 		}
 
@@ -1596,8 +1624,10 @@ StartReadBuffersImpl(ReadBuffersOperation *operation,
 }
 
 /*
- * Begin reading a range of blocks beginning at blockNum and extending for
- * *nblocks.  *nblocks and the buffers array are in/out parameters.  On entry,
+ * Begin reading *nblocks starting at blockNum, in descending block number
+ * order with READ_BUFFERS_BACKWARD or ascending order otherwise.  In both
+ * cases buffers and any forwarded pins are in the caller's requested order.
+ * *nblocks and the buffers array are in/out parameters.  On entry,
  * the buffers elements covered by *nblocks must hold either InvalidBuffer or
  * buffers forwarded by an earlier call to StartReadBuffers() that was split
  * and is now being continued.  On return, *nblocks holds the number of blocks
@@ -1653,9 +1683,16 @@ StartReadBuffer(ReadBuffersOperation *operation,
 	return result;
 }
 
-/*
- * Perform sanity checks on the ReadBuffersOperation.
- */
+/* Translate an offset in ascending disk order to the caller's array index. */
+static inline int
+ReadBuffersDiskIndex(const ReadBuffersOperation *operation, int offset)
+{
+	if (operation->flags & READ_BUFFERS_BACKWARD)
+		return operation->nblocks - 1 - offset;
+	return offset;
+}
+
+/* Perform sanity checks on the ReadBuffersOperation. */
 static void
 CheckReadBuffersOperation(ReadBuffersOperation *operation, bool is_complete)
 {
@@ -1665,12 +1702,15 @@ CheckReadBuffersOperation(ReadBuffersOperation *operation, bool is_complete)
 
 	for (int i = 0; i < operation->nblocks; i++)
 	{
-		Buffer		buffer = operation->buffers[i];
+		int			index = ReadBuffersDiskIndex(operation, i);
+		Buffer		buffer = operation->buffers[index];
 		BufferDesc *buf_hdr = BufferIsLocal(buffer) ?
 			GetLocalBufferDescriptor(-buffer - 1) :
 			GetBufferDescriptor(buffer - 1);
 
-		Assert(BufferGetBlockNumber(buffer) == operation->blocknum + i);
+		Assert(BufferGetBlockNumber(buffer) ==
+			   ((operation->flags & READ_BUFFERS_BACKWARD) ?
+				operation->blocknum - index : operation->blocknum + index));
 		Assert(pg_atomic_read_u64(&buf_hdr->state) & BM_TAG_VALID);
 
 		if (i < operation->nblocks_done)
@@ -1847,7 +1887,8 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 
 			if (unlikely(operation->foreign_io))
 			{
-				Buffer		buffer = operation->buffers[operation->nblocks_done];
+				int			index = ReadBuffersDiskIndex(operation, operation->nblocks_done);
+				Buffer		buffer = operation->buffers[index];
 				BufferDesc *desc = BufferIsLocal(buffer) ?
 					GetLocalBufferDescriptor(-buffer - 1) :
 					GetBufferDescriptor(buffer - 1);
@@ -1855,7 +1896,7 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 
 				if (buf_state & BM_VALID)
 				{
-					BlockNumber blocknum = operation->blocknum + operation->nblocks_done;
+					BlockNumber blocknum = BufferGetBlockNumber(buffer);
 
 					operation->nblocks_done += 1;
 					Assert(operation->nblocks_done <= operation->nblocks);
@@ -1912,7 +1953,7 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 		 * operation to be completed at this point (as more operations may
 		 * have been queued).
 		 */
-		AsyncReadBuffers(operation, &ignored_nblocks_progress);
+		AsyncReadBuffers(operation, &ignored_nblocks_progress, false);
 	}
 
 	CheckReadBuffersOperation(operation, true);
@@ -1929,8 +1970,9 @@ WaitReadBuffers(ReadBuffersOperation *operation)
  * concurrently been read in. If the first to-be-read buffer is already valid,
  * no IO will be issued.
  *
- * To support retries after partial reads, the first operation->nblocks_done
- * buffers are skipped.
+ * StartReadBuffersImpl() can shorten the operation, so probe in the caller's
+ * order and accept a prefix.  Once the length is fixed, retry in disk order:
+ * a partial read always completed the lowest blocks, even for a backward run.
  *
  * On return *nblocks_progress is updated to reflect the number of buffers
  * affected by the call. If the first buffer is valid, *nblocks_progress is
@@ -1940,16 +1982,21 @@ WaitReadBuffers(ReadBuffersOperation *operation)
  * false if the buffer was already valid.
  */
 static bool
-AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
+AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress,
+				 bool can_shorten)
 {
 	Buffer	   *buffers = &operation->buffers[0];
 	int			flags = operation->flags;
 	ForkNumber	forknum = operation->forknum;
 	char		persistence = operation->persistence;
 	int16		nblocks_done = operation->nblocks_done;
-	BlockNumber blocknum = operation->blocknum + nblocks_done;
-	Buffer	   *io_buffers = &operation->buffers[nblocks_done];
-	int			io_buffers_len = 0;
+	bool		backward = (flags & READ_BUFFERS_BACKWARD) != 0;
+	int			first = can_shorten ? 0 : ReadBuffersDiskIndex(operation, nblocks_done);
+	int			step = backward && !can_shorten ? -1 : 1;
+	BlockNumber blocknum = backward ? operation->blocknum - first : operation->blocknum + first;
+	Buffer	   *io_buffers = &buffers[first];
+	Buffer		backward_buffers[MAX_IO_COMBINE_LIMIT];
+	int			io_buffers_len;
 	PgAioHandle *ioh;
 	uint32		ioh_flags = 0;
 	void	   *io_pages[MAX_IO_COMBINE_LIMIT];
@@ -1957,6 +2004,8 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	IOObject	io_object;
 	instr_time	io_start;
 	StartBufferIOResult status;
+
+	Assert(!can_shorten || nblocks_done == 0);
 
 	if (persistence == RELPERSISTENCE_TEMP)
 	{
@@ -2059,7 +2108,7 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	 * yet set its wait reference. In this case, we have no choice but to wait
 	 * for either the wait reference to be valid or the IO to be done.
 	 */
-	status = StartBufferIO(buffers[nblocks_done], true, true,
+	status = StartBufferIO(io_buffers[0], true, true,
 						   &operation->io_wref);
 	if (status != BUFFER_IO_READY_FOR_IO)
 	{
@@ -2099,10 +2148,6 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 		return true;
 	}
 
-	Assert(io_buffers[0] == buffers[nblocks_done]);
-	io_pages[0] = BufferGetBlock(buffers[nblocks_done]);
-	io_buffers_len = 1;
-
 	/*
 	 * NB: As little code as possible should be added between the
 	 * StartBufferIO() above, the further StartBufferIO()s below and the
@@ -2115,19 +2160,37 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	 * buffers at the same time?  In this case we don't wait if we see an I/O
 	 * already in progress (see comment above).
 	 */
-	for (int i = nblocks_done + 1; i < operation->nblocks; i++)
+	for (io_buffers_len = 1; io_buffers_len < operation->nblocks - nblocks_done;
+		 io_buffers_len++)
 	{
-		/* Must be consecutive block numbers. */
-		Assert(BufferGetBlockNumber(buffers[i - 1]) ==
-			   BufferGetBlockNumber(buffers[i]) - 1);
+		Buffer		buffer = io_buffers[io_buffers_len * step];
 
-		status = StartBufferIO(buffers[i], true, false, NULL);
+		status = StartBufferIO(buffer, true, false, NULL);
 		if (status != BUFFER_IO_READY_FOR_IO)
 			break;
+	}
 
-		Assert(io_buffers[io_buffers_len] == buffers[i]);
+	/*
+	 * Submit pages and completion callback IDs in disk order.  Leave the
+	 * caller's array alone: it also contains pins forwarded across a split.
+	 */
+	if (backward)
+	{
+		int			lowest = first;
 
-		io_pages[io_buffers_len++] = BufferGetBlock(buffers[i]);
+		if (can_shorten)
+		{
+			lowest += io_buffers_len - 1;
+			blocknum -= io_buffers_len - 1;
+		}
+		for (int i = 0; i < io_buffers_len; i++)
+			backward_buffers[i] = buffers[lowest - i];
+		io_buffers = backward_buffers;
+	}
+	for (int i = 0; i < io_buffers_len; i++)
+	{
+		Assert(BufferGetBlockNumber(io_buffers[i]) == blocknum + i);
+		io_pages[i] = BufferGetBlock(io_buffers[i]);
 	}
 
 	/* get a reference to wait for in WaitReadBuffers() */
@@ -8769,6 +8832,7 @@ buffer_readv_complete(PgAioHandle *ioh, PgAioResult prior_result,
 	uint8		zeroed_count = 0;
 	uint8		ignored_count = 0;
 	uint8		checkfail_count = 0;
+	bool		backward = (cb_data & READ_BUFFERS_BACKWARD) != 0;
 	uint64	   *io_data;
 	uint8		handle_data_len;
 
@@ -8780,13 +8844,17 @@ buffer_readv_complete(PgAioHandle *ioh, PgAioResult prior_result,
 	else
 		Assert(!td->smgr.is_temp);
 
-	/*
-	 * Iterate over all the buffers affected by this IO and call the
-	 * per-buffer completion function for each buffer.
-	 */
 	io_data = pgaio_io_get_handle_data(ioh, &handle_data_len);
-	for (uint8 buf_off = 0; buf_off < handle_data_len; buf_off++)
+
+	/*
+	 * Verify pages in pin order for better locality when computing checksums.
+	 * The buffer IDs are in disk order, so walk them in reverse for a
+	 * backward read.  Use the disk offset to identify pages completed by a
+	 * short read.
+	 */
+	for (int i = 0; i < handle_data_len; i++)
 	{
+		uint8		buf_off = backward ? handle_data_len - 1 - i : i;
 		Buffer		buf = io_data[buf_off];
 		bool		failed;
 		bool		failed_verification = false;
@@ -8812,15 +8880,14 @@ buffer_readv_complete(PgAioHandle *ioh, PgAioResult prior_result,
 								  &zeroed_buffer);
 
 		/*
-		 * Track information about the number of different kinds of error
-		 * conditions across all pages, as there can be multiple pages failing
-		 * verification as part of one IO.
+		 * For each kind of failure, report the count and the lowest disk
+		 * offset.  On a backward read that's the last such failure we see.
 		 */
-		if (failed_verification && !zeroed_buffer && error_count++ == 0)
+		if (failed_verification && !zeroed_buffer && (error_count++ == 0 || backward))
 			first_error_off = buf_off;
-		if (zeroed_buffer && zeroed_count++ == 0)
+		if (zeroed_buffer && (zeroed_count++ == 0 || backward))
 			first_zeroed_off = buf_off;
-		if (ignored_checksum && ignored_count++ == 0)
+		if (ignored_checksum && (ignored_count++ == 0 || backward))
 			first_ignored_off = buf_off;
 		if (failed_checksum)
 			checkfail_count++;
