@@ -3013,6 +3013,37 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
      </listitem>
     </varlistentry>
 
+    <varlistentry id="protocol-replication-start-feedback">
+     <term><literal>START_FEEDBACK</literal> <literal>SLOT</literal> <replaceable>slot_name</replaceable> <literal>TIMELINE</literal> <replaceable>tli</replaceable>
+      <indexterm><primary>START_FEEDBACK</primary></indexterm>
+     </term>
+     <listitem>
+      <para>
+       Starts a feedback-only session on a physical replication connection.
+       The server enters bidirectional COPY mode but sends no WAL data.
+       The client can send <link linkend="protocol-replication-standby-status-update">standby
+       status updates</link>; any other CopyData message type from the client
+       causes the server to close the connection.  A status update can request
+       a <link linkend="protocol-replication-primary-keepalive-message">keepalive</link>,
+       whose WAL location is the server's flush position.
+       The server records the reply time and ignores the reported WAL
+       locations.  The connection cannot act as a synchronous standby.
+      </para>
+      <para>
+       The named slot must be a physical slot that has already reserved
+       WAL.  The server acquires it for the duration of the command.
+       The client must specify a timeline in the server's history.  For any
+       timeline other than timeline 1, the server's timeline history must show
+       where it began.
+      </para>
+      <para>
+       To end the session, send CopyDone.  The server replies with CopyDone
+       and releases the slot before sending CommandComplete.  Wait for
+       ReadyForQuery before issuing another command on the same connection.
+      </para>
+     </listitem>
+    </varlistentry>
+
     <varlistentry id="protocol-replication-start-replication-slot-logical">
      <term><literal>START_REPLICATION</literal> <literal>SLOT</literal> <replaceable class="parameter">slot_name</replaceable> <literal>LOGICAL</literal> <replaceable class="parameter">XXX/XXX</replaceable> [ ( <replaceable>option_name</replaceable> [ <replaceable>option_value</replaceable> ] [, ...] ) ]</term>
      <listitem>
