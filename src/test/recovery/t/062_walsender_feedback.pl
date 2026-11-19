@@ -1,7 +1,7 @@
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# A feedback-only walsender can report the end of WAL in a keepalive, but
-# must not send WAL or release a commit waiting for a synchronous standby.
+# A feedback-only walsender can advance a physical slot to a valid replay
+# position, but must not send WAL or release a synchronous commit.
 # Act as the standby so we can choose which messages the walsender receives.
 
 use strict;
@@ -18,7 +18,6 @@ plan skip_all =>
   'raw replication connection requires local socket authentication'
   unless $PostgreSQL::Test::Utils::use_unix_sockets;
 
-# Enable logical decoding so we can check that feedback rejects a logical slot.
 my $primary = PostgreSQL::Test::Cluster->new('primary');
 $primary->init(allows_streaming => 'logical');
 
@@ -26,22 +25,25 @@ $primary->init(allows_streaming => 'logical');
 # a streaming standby with that name could release the writer.  Disable
 # timed keepalives (0) so we only see the one requested by the client.  Use
 # local commits for setup; only the writer below should wait for a standby.
+# Logical decoding on the failover slot must wait for feedback_slot.
 my $standby_name = 'feedback_standby';
 $primary->append_conf(
 	'postgresql.conf', qq(
 synchronous_standby_names = '$standby_name'
 synchronous_commit = local
+synchronized_standby_slots = 'feedback_slot'
 wal_sender_timeout = 0
 ));
 $primary->start;
 plan skip_all => 'this test requires working raw_connect()'
   unless $primary->raw_connect_works();
 
-# Of the two physical slots, only feedback_slot reserves WAL at creation.
-# Use test_decoding to create a logical slot for the wrong-slot-type check.
+my $create_feedback_slot = q[
+	SELECT lsn FROM pg_create_physical_replication_slot('feedback_slot', immediately_reserve => true)];
+my $initial_lsn = $primary->safe_psql('postgres', $create_feedback_slot);
 $primary->safe_psql(
 	'postgres', q[
-	SELECT pg_create_physical_replication_slot('feedback_slot', immediately_reserve => true);
+	CREATE TABLE feedback_test (i integer);
 	SELECT pg_create_physical_replication_slot('unreserved');
 	SELECT pg_create_logical_replication_slot('decode_slot', 'test_decoding', failover => true);
 ]);
@@ -70,42 +72,64 @@ for my $case (
 	like($stderr, $expected, "rejected $command");
 }
 
-# Use a separate physical replication connection for START_FEEDBACK.
-my $socket = $primary->raw_connect();
-binmode $socket;
-send_startup_packet();
-# A Query ('Q') contains a NUL-terminated command.  CopyBothResponse ('W')
-# means the server accepted it and entered bidirectional COPY.
+# Pause replay so the standby can receive both inserts without applying them.
+$primary->backup('base');
+my $standby = PostgreSQL::Test::Cluster->new('standby');
+$standby->init_from_backup($primary, 'base', has_streaming => 1);
+$standby->start;
+my $standby_initial_lsn =
+  $standby->safe_psql('postgres', $create_feedback_slot);
+$standby->safe_psql('postgres', 'SELECT pg_wal_replay_pause()');
+
+my $socket;
 my $start_feedback = "START_FEEDBACK SLOT feedback_slot TIMELINE 1\0";
-send_message('Q', $start_feedback);
-expect_message('W', 'START_FEEDBACK entered bidirectional COPY');
+connect_feedback($primary);
 is($primary->slot('feedback_slot')->{active},
 	't', 'feedback acquired the physical slot');
 
-# CREATE TABLE generates WAL.  Wait for psql's marker rather than for the
-# command to finish: its commit must block until a synchronous standby replies.
+# Row 0 commits locally; row 1 waits for synchronous replication.
+$primary->safe_psql('postgres', 'INSERT INTO feedback_test VALUES (0)');
+my $row0_lsn = $primary->lsn('flush');
+
 my $writer = $primary->background_psql('postgres');
 $writer->query_safe('SET synchronous_commit = on');
 my $writer_pid = $writer->query_safe('SELECT pg_backend_pid()');
 my $writer_wait =
   "SELECT wait_event FROM pg_stat_activity WHERE pid = $writer_pid";
 $writer->query_until(qr/starting write/,
-	"\\echo starting write\nCREATE TABLE feedback_test (i integer);\n");
-# SyncRep confirms this writer reached the synchronous replication wait.
+	"\\echo starting write\nINSERT INTO feedback_test VALUES (1);\n");
 $primary->poll_query_until('postgres', $writer_wait, 'SyncRep')
   or die 'commit did not start waiting for a synchronous standby';
 
-# Report a position that covers the waiting commit.  Use a fixed, nonzero
-# send time: one microsecond after the PostgreSQL epoch, in two 32-bit words.
 # A zero timestamp would show up as NULL in pg_stat_replication.reply_time.
 my $report_time = pack('NN', 0, 1);
-my $reported_lsn = $primary->lsn('flush');
-my $wal_end = report_progress($reported_lsn, $report_time);
-# Compare the positions as pg_lsn values; psql prints true as 't'.
+my $row1_lsn = $primary->lsn('flush');
+
+is(restart_lsn_after_report($primary, 'FFFFFFFF/FFFFFFFF'),
+	$initial_lsn, 'ignored replay ahead of the primary');
+is(restart_lsn_after_report($primary, $row1_lsn, $row0_lsn, $row1_lsn),
+	$initial_lsn, 'ignored replay ahead of standby flush');
+is(restart_lsn_after_report($primary, $row1_lsn, $row1_lsn, $row0_lsn),
+	$row0_lsn, 'advanced only to replay');
+is(restart_lsn_after_report($primary, $initial_lsn),
+	$row0_lsn, 'stale report did not rewind the slot');
+
+my $wal_end = report_progress($row1_lsn);
 is( $primary->safe_psql(
-		'postgres', "SELECT '$wal_end'::pg_lsn >= '$reported_lsn'::pg_lsn"),
+		'postgres', "SELECT '$wal_end'::pg_lsn >= '$row1_lsn'::pg_lsn"),
 	't',
 	'keepalive covers the waiting commit');
+is($primary->slot('feedback_slot')->{restart_lsn},
+	$row1_lsn, 'advanced to the replayed commit');
+
+# Decode only through the reported LSN; newer WAL has not been confirmed.
+like(
+	$primary->safe_psql(
+		'postgres',
+		"SELECT data FROM pg_logical_slot_peek_changes('decode_slot', '$row1_lsn', NULL)",
+		timeout => $PostgreSQL::Test::Utils::timeout_default),
+	qr/^table public\.feedback_test: INSERT: i\[integer\]:0$/m,
+	'logical decoding returned row 0 after feedback advanced the slot');
 is($primary->safe_psql('postgres', $writer_wait),
 	'SyncRep', 'feedback did not release the synchronous commit');
 
@@ -150,18 +174,39 @@ ok( $primary->poll_query_until(
 	'walsender closed the connection after a disallowed message');
 
 $socket->close;
+
+# Report the same LSN before and after the standby replays the inserts.
+connect_feedback($standby);
+$primary->wait_for_catchup($standby, 'flush', $row0_lsn);
+is(restart_lsn_after_report($standby, $row0_lsn),
+	$standby_initial_lsn,
+	'cascading sender ignored WAL it received but has not replayed');
+
+$standby->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
+$primary->wait_for_catchup($standby, 'replay', $row1_lsn);
+is(restart_lsn_after_report($standby, $row0_lsn),
+	$row0_lsn, 'cascading sender accepted the same report after replay');
+$standby->promote;
+
+# This session still reports on timeline 1. The last record replayed
+# before promotion ends at the fork.
+my $fork = $standby->lsn('replay');
+is(restart_lsn_after_report($standby, $standby->lsn('flush')),
+	$row0_lsn, 'ignored replay past the fork');
+is(restart_lsn_after_report($standby, $fork),
+	$fork, 'accepted replay exactly to the fork');
+$standby->stop;
+$socket->close;
 $primary->stop;
 done_testing();
 
-# The startup packet has no type byte.  Its body starts with the protocol
-# version (3.0, two network-order 16-bit integers), followed by NUL-terminated
-# parameter names and values.  An empty name ends the list.
-sub send_startup_packet
+sub connect_feedback
 {
-	my $user = $primary->safe_psql('postgres', 'SELECT current_user');
+	my ($node) = @_;
+	my $user = $node->safe_psql('postgres', 'SELECT current_user');
+	$socket = $node->raw_connect();
+	binmode $socket;
 	my $version = pack('nn', 3, 0);
-	# replication=true selects physical replication; application_name must
-	# match the synchronous standby name configured above.
 	my $parameters = join("\0",
 		'user', $user, 'replication', 'true',
 		'application_name', $standby_name, '', '');
@@ -173,23 +218,27 @@ sub send_startup_packet
 		my ($type) = receive_message($deadline);
 		last if $type eq 'Z';    # ReadyForQuery ends the startup exchange.
 	}
+	send_message('Q', $start_feedback);
+	expect_message('W',
+		'START_FEEDBACK entered bidirectional COPY on ' . $node->name);
 }
 
 # Send one standby status update, then read the requested keepalive.  Once
 # it arrives we know that the walsender has processed this particular report.
+# A single LSN means that write, flush, and replay are all at that position.
 sub report_progress
 {
-	my ($replay, $send_time) = @_;
-	# An LSN is printed as high/low hexadecimal halves.  Send each half as
-	# a network-order 32-bit integer; this also works on 32-bit Perl.
-	my ($high, $low) = split(m{/}, $replay);
-	my $position = pack('NN', hex($high), hex($low));
-	# 'r' identifies a standby status update inside CopyData ('d').  The
-	# LSNs are write, flush, replay, in order.  A final byte of 1 asks for
-	# an immediate reply.
-	my $request_reply = pack('C', 1);
-	my $positions = $position x 3;
-	send_message('d', 'r' . $positions . $send_time . $request_reply);
+	my ($write, $flush, $replay) = @_;
+	$flush  //= $write;
+	$replay //= $flush;
+	# Pack each half of the LSN separately to support 32-bit Perl.
+	my $positions = '';
+	foreach my $lsn ($write, $flush, $replay)
+	{
+		my ($high, $low) = split(m{/}, $lsn);
+		$positions .= pack('NN', hex($high), hex($low));
+	}
+	send_message('d', 'r' . $positions . $report_time . pack('C', 1));
 
 	my ($type, $body) = receive_message();
 	die "expected CopyData after reporting replay $replay, got '$type'"
@@ -200,8 +249,13 @@ sub report_progress
 	return sprintf('%X/%X', $wal_end_high, $wal_end_low);
 }
 
-# Each message has a four-byte length ('N' for network byte order).  The
-# length includes the length field itself but not the one-byte message type.
+sub restart_lsn_after_report
+{
+	my ($node, @positions) = @_;
+	report_progress(@positions);
+	return $node->slot('feedback_slot')->{restart_lsn};
+}
+
 sub send_message
 {
 	my ($type, $body) = @_;
