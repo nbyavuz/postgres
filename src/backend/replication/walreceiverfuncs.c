@@ -221,9 +221,9 @@ ShutdownWalRcv(void)
 /*
  * Request a feedback-only receiver after startup has replayed a record and
  * found more WAL in the archive or pg_wal.  Never interrupt an active or
- * starting WAL stream.
+ * starting WAL stream.  Return true if a new receiver was requested.
  */
-void
+bool
 RequestWalReceiverFeedback(const char *conninfo, const char *slotname)
 {
 	WalRcvState state;
@@ -240,9 +240,10 @@ RequestWalReceiverFeedback(const char *conninfo, const char *slotname)
 	if (state == WALRCV_WAITING)
 		ShutdownWalRcv();
 	else if (state != WALRCV_STOPPED)
-		return;
+		return false;
 
 	RequestWalReceiver(true, 0, InvalidXLogRecPtr, conninfo, slotname, false);
+	return true;
 }
 
 /*
