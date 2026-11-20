@@ -254,6 +254,14 @@ static bool lastSourceFailed = false;
 static bool pendingWalRcvRestart = false;
 
 /*
+ * Check whether to start a feedback receiver when replay passes this LSN.
+ * PG_UINT64_MAX disables the check; zero requests a check after the next
+ * record is applied.  Otherwise this is a WAL segment boundary.
+ */
+static XLogRecPtr feedbackCheckAfter = PG_UINT64_MAX;
+static TimestampTz lastWalRcvFeedbackRequest = 0;
+
+/*
  * These variables track when we last obtained some WAL data to process,
  * and where we got it from.  (XLogReceiptSource is initially the same as
  * readSource, but readSource gets reset to zero when we don't have data
@@ -341,6 +349,8 @@ static bool recoveryStopAfter;
 static void ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *replayTLI);
 
 static void EnableStandbyMode(void);
+static void MaybeStartWalReceiverFeedback(void);
+static void RestartWalReceiverFeedback(void);
 static void readRecoverySignalFile(void);
 static void validateRecoveryParameters(void);
 static bool read_backup_label(XLogRecPtr *checkPointLoc,
@@ -1803,6 +1813,17 @@ PerformWalRecovery(void)
 			 */
 			ApplyWalRecord(xlogreader, record, &replayTLI);
 
+			if (unlikely(xlogreader->EndRecPtr > feedbackCheckAfter))
+			{
+				/*
+				 * The prefetcher can open the next segment before replay gets
+				 * there.  Check after applying the first record, then only
+				 * when completed replay passes the next segment boundary.
+				 */
+				feedbackCheckAfter = TYPEALIGN64(wal_segment_size, xlogreader->EndRecPtr);
+				MaybeStartWalReceiverFeedback();
+			}
+
 			/*
 			 * Wake up processes waiting for standby replay, write, or flush
 			 * LSN to reach current replay position.  Replay implies that the
@@ -2058,6 +2079,10 @@ ApplyWalRecord(XLogReaderState *xlogreader, XLogRecord *record, TimeLineID *repl
 
 		/* Reset the prefetcher. */
 		XLogPrefetchReconfigure();
+
+		/* A feedback session on the old timeline can't report this record. */
+		if (lastWalRcvFeedbackRequest != 0)
+			RestartWalReceiverFeedback();
 	}
 }
 
@@ -3567,6 +3592,7 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 							bool nonblocking)
 {
 	static TimestampTz last_fail_time = 0;
+	static bool requestedStream = false;
 	TimestampTz now;
 	bool		streaming_reply_sent = false;
 
@@ -3655,6 +3681,8 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 					 * walreceiver if necessary.
 					 */
 					currentSource = XLOG_FROM_STREAM;
+					feedbackCheckAfter = PG_UINT64_MAX;
+					lastWalRcvFeedbackRequest = 0;
 					startWalReceiver = true;
 					break;
 
@@ -3680,6 +3708,17 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 					 * standby mode.
 					 */
 					Assert(StandbyMode);
+
+					/*
+					 * After a failed streaming attempt, check for feedback
+					 * once we apply a record from the archive or pg_wal.
+					 * Opening a recycled segment does not mean it contains
+					 * usable WAL. A receiver waiting at the end of a timeline
+					 * hasn't failed.
+					 */
+					if (requestedStream && WalRcvGetState() != WALRCV_WAITING)
+						feedbackCheckAfter = InvalidXLogRecPtr;
+					requestedStream = false;
 
 					/*
 					 * Before we leave XLOG_FROM_STREAM state, make sure that
@@ -3790,8 +3829,8 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 			case XLOG_FROM_PG_WAL:
 
 				/*
-				 * WAL receiver must not be running when reading WAL from
-				 * archive or pg_wal.
+				 * A feedback-only receiver may run here, but no receiver may
+				 * write WAL while startup is restoring it.
 				 */
 				Assert(!WalRcvStreaming());
 
@@ -3839,6 +3878,8 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 					if (pendingWalRcvRestart && !startWalReceiver)
 					{
 						XLogShutdownWalRcv();
+						/* A configuration change ended the old stream. */
+						requestedStream = false;
 
 						/*
 						 * Re-scan for possible new timelines if we were
@@ -3892,6 +3933,7 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 						RequestXLogStreaming(tli, ptr, PrimaryConnInfo,
 											 PrimarySlotName,
 											 wal_receiver_create_temp_slot);
+						requestedStream = true;
 						flushedUpto = InvalidXLogRecPtr;
 					}
 
@@ -4407,13 +4449,61 @@ XLogFileReadAnyTLI(XLogSegNo segno, XLogSource source)
 }
 
 /*
- * Set flag to signal the walreceiver to restart.  (The startup process calls
- * this on noticing a relevant configuration change.)
+ * After a streaming failure, request feedback for the configured upstream
+ * and slot unless promotion is pending.  Rate-limit startup's requests to
+ * launch a walreceiver, not the status reports sent by a connected one.
+ */
+static void
+MaybeStartWalReceiverFeedback(void)
+{
+	TimestampTz now;
+
+	Assert(StandbyMode && InRedo);
+	if (LocalPromoteIsTriggered || IsPromoteSignaled() ||
+		PrimaryConnInfo[0] == '\0' || PrimarySlotName[0] == '\0')
+		return;
+
+	now = GetCurrentTimestamp();
+	if (TimestampDifferenceExceeds(lastWalRcvFeedbackRequest, now,
+								   wal_retrieve_retry_interval))
+	{
+		if (RequestWalReceiverFeedback(PrimaryConnInfo, PrimarySlotName))
+			lastWalRcvFeedbackRequest = now;
+	}
+}
+
+/*
+ * Stop any receiver using the old connection settings or replay timeline.
+ * The retry interval for the old request need not delay a new one.
+ */
+static void
+RestartWalReceiverFeedback(void)
+{
+	Assert(currentSource != XLOG_FROM_STREAM);
+	if (WalRcvRunning())
+		ShutdownWalRcv();
+	lastWalRcvFeedbackRequest = 0;
+
+	/* Once we've applied WAL, we can reconsider feedback even during a pause. */
+	if (InRedo && feedbackCheckAfter != PG_UINT64_MAX &&
+		XLogRecPtrIsValid(feedbackCheckAfter))
+		MaybeStartWalReceiverFeedback();
+}
+
+/*
+ * A connection setting has changed.  During archive or local replay, startup
+ * can reconsider feedback immediately.  When streaming, leave the restart to
+ * the WAL retrieval loop.
  */
 void
 StartupRequestWalReceiverRestart(void)
 {
-	if (currentSource == XLOG_FROM_STREAM && WalRcvRunning())
+	if (!StandbyMode)
+		return;
+
+	if (currentSource != XLOG_FROM_STREAM)
+		RestartWalReceiverFeedback();
+	else if (WalRcvRunning())
 	{
 		ereport(LOG,
 				(errmsg("WAL receiver process shutdown requested")));
