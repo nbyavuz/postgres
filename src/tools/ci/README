@@ -52,6 +52,16 @@ The high-level status of workflow runs on public repositories are visible
 without being logged into GitHub, however details including logs require being
 logged in.
 
+If GitHub reports that no hosted runner picked up a CI job, CI requests a
+rerun after the workflow finishes.  Set the repository or organization variable
+PG_CI_MAX_RETRIES to a nonnegative integer to limit the number of retries per
+workflow run.  The default is 1; set it to 0 to disable automatic retries.
+Manual reruns also count toward this limit.
+
+If several jobs could not get a runner, CI retries them together only if
+there are no other failures or cancellations.
+GitHub also reruns jobs that depend on a retried job.
+
 
 Containers / Images used for CI
 ===============================
@@ -94,5 +104,5 @@ default runner suitable for that operating system is used:
 - PG_CI_RUNS_ON_LINUX:   Linux jobs, including SanityCheck and CompilerWarnings
 - PG_CI_RUNS_ON_WINDOWS: the Windows (VS) and MinGW jobs
 - PG_CI_RUNS_ON_MACOS:   the macOS job
-- PG_CI_RUNS_ON_SETUP:   the lightweight bookkeeping jobs (opt-in warning and
-                         job setup)
+- PG_CI_RUNS_ON_SETUP:   the lightweight bookkeeping jobs (opt-in warning,
+                         job setup, and CI retries)

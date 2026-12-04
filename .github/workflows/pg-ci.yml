@@ -25,10 +25,12 @@ concurrency:
   # workflow active for that branch. But on stable branches & master, we
   # neither want to wait for prior runs, nor to cancel them, so that each
   # separately pushed commit is tested.  We achieve that by setting a unique
-  # concurrency group when on such a branch.
+  # concurrency group when on such a branch.  Use the run's own group for an
+  # automatic retry, too, so it cannot cancel CI for a newer push.
   group: |
     ${{github.workflow }}-${{
-    case(github.ref == 'refs/heads/master' ||
+    case((github.run_attempt != '1' && github.triggering_actor == 'github-actions[bot]') ||
+         github.ref == 'refs/heads/master' ||
          (startsWith(github.ref, 'refs/heads/REL_') && endsWith(github.ref, '_STABLE')),
          github.run_id,
          github.ref)

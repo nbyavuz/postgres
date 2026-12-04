@@ -1,0 +1,67 @@
+name: Retry CI jobs that could not acquire a runner
+
+on:
+  workflow_run:
+    workflows: ['CI for PostgreSQL']
+    types: [completed]
+
+jobs:
+  retry-jobs:
+    if: |
+      vars.PG_CI_ENABLED == '1' &&
+      github.event.workflow_run.path == '.github/workflows/pg-ci.yml' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt <= fromJSON(vars.PG_CI_MAX_RETRIES || '1')
+    runs-on: ${{ vars.PG_CI_RUNS_ON_SETUP || 'ubuntu-slim' }}
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const run = context.payload.workflow_run;
+            const actions = github.rest.actions;
+            const workflowRun = {...context.repo, run_id: run.id};
+            const jobs = await github.paginate(actions.listJobsForWorkflowRun, workflowRun);
+            const reason = 'The job was not acquired by Runner of type hosted even after multiple attempts';
+            const unsuccessful = jobs.filter(job =>
+              !['success', 'skipped', 'neutral'].includes(job.conclusion));
+            const retryable = [];
+            for (const job of unsuccessful) {
+              if (!['cancelled', 'failure'].includes(job.conclusion) ||
+                  job.runner_name || job.steps?.length)
+                continue;
+
+              const annotations = await github.paginate(`GET ${job.check_run_url}/annotations`);
+              if (annotations.some(a => a.annotation_level === 'failure' && a.message === reason))
+                retryable.push(job);
+            }
+            if (!retryable.length)
+              return;
+
+            // GitHub can retry one job or all failed jobs, but not an arbitrary subset.
+            if (retryable.length > 1 && retryable.length !== unsuccessful.length) {
+              core.info('Skipping automatic retry: other jobs also failed or were cancelled.');
+              return;
+            }
+
+            // Older branches lack the concurrency group that protects newer pushes.
+            const {data: files} = await github.rest.repos.getContent({
+              ...context.repo, ref: run.head_sha, path: '.github/workflows'
+            });
+            if (!files.some(f => f.name === 'pg-ci-retry.yml'))
+              return;
+
+            // The failed-jobs endpoint acts on the latest attempt, not the event's attempt.
+            const {data: latest} = await actions.getWorkflowRun(workflowRun);
+            if (latest.run_attempt !== run.run_attempt || latest.conclusion !== 'failure')
+              return;
+
+            core.info(`Retrying ${retryable.map(job => job.html_url).join(', ')}: ${reason}`);
+            if (retryable.length === 1)
+              await actions.reRunJobForWorkflowRun({...context.repo, job_id: retryable[0].id});
+            else
+              await actions.reRunWorkflowFailedJobs(workflowRun);
