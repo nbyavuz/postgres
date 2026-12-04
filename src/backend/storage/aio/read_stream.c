@@ -307,35 +307,23 @@ read_stream_unget_block(ReadStream *stream, BlockNumber blocknum)
 }
 
 /*
- * Start as much of the current pending read as we can.  If we have to split it
- * because of the per-backend buffer limit, or the buffer manager decides to
- * split it, then the pending read is adjusted to hold the remaining portion.
- *
- * We can always start a read of at least size one if we have no progress yet.
- * Otherwise it's possible that we can't start a read at all because of a lack
- * of buffers, and then false is returned.  Buffer shortages also reduce the
- * distance to a level that prevents look-ahead until buffers are released.
+ * Queue one ascending read and return the number of blocks accepted by the
+ * buffer manager.  It may split the read and forward pins to the next call.
  */
-static bool
-read_stream_start_pending_read(ReadStream *stream)
+static int
+read_stream_start_read(ReadStream *stream, BlockNumber blocknum, int nblocks,
+					   int flags)
 {
 	bool		need_wait;
-	int			requested_nblocks;
-	int			nblocks;
-	int			flags;
+	int			requested_nblocks = nblocks;
 	int			forwarded;
 	int16		io_index;
 	int16		overflow;
 	int16		buffer_index;
-	int			buffer_limit;
 
-	/* This should only be called with a pending read. */
-	Assert(stream->pending_read_nblocks > 0);
-	Assert(stream->pending_read_nblocks <= stream->io_combine_limit);
-
-	/* We had better not exceed the per-stream buffer limit with this read. */
-	Assert(stream->pinned_buffers + stream->pending_read_nblocks <=
-		   stream->max_pinned_buffers);
+	Assert(nblocks > 0 && nblocks <= stream->io_combine_limit);
+	Assert(stream->pinned_buffers + nblocks <= stream->max_pinned_buffers);
+	Assert(stream->ios_in_progress < stream->max_ios);
 
 #ifdef USE_ASSERT_CHECKING
 	/* We had better not be overwriting an existing pinned buffer. */
@@ -349,87 +337,20 @@ read_stream_start_pending_read(ReadStream *stream)
 	 * had to split the operation should match the leading blocks of this
 	 * following StartReadBuffers() call.
 	 */
-	Assert(stream->forwarded_buffers <= stream->pending_read_nblocks);
+	Assert(stream->forwarded_buffers <= nblocks);
 	for (int i = 0; i < stream->forwarded_buffers; ++i)
 		Assert(BufferGetBlockNumber(stream->buffers[stream->next_buffer_index + i]) ==
-			   stream->pending_read_blocknum + i);
+			   blocknum + i);
 
 	/*
 	 * Check that we've cleared the queue/overflow entries corresponding to
 	 * the rest of the blocks covered by this read, unless it's the first go
 	 * around and we haven't even initialized them yet.
 	 */
-	for (int i = stream->forwarded_buffers; i < stream->pending_read_nblocks; ++i)
+	for (int i = stream->forwarded_buffers; i < nblocks; ++i)
 		Assert(stream->next_buffer_index + i >= stream->initialized_buffers ||
 			   stream->buffers[stream->next_buffer_index + i] == InvalidBuffer);
 #endif
-
-	/* Do we need to issue read-ahead advice? */
-	flags = stream->read_buffers_flags;
-	if (stream->advice_enabled)
-	{
-		if (stream->pending_read_blocknum == stream->seq_blocknum)
-		{
-			/*
-			 * Sequential:  Issue advice until the preadv() calls have caught
-			 * up with the first advice issued for this sequential region, and
-			 * then stay out of the way of the kernel's own read-ahead.
-			 */
-			if (stream->seq_until_processed != InvalidBlockNumber)
-				flags |= READ_BUFFERS_ISSUE_ADVICE;
-		}
-		else
-		{
-			/*
-			 * Random jump:  Note the starting location of a new potential
-			 * sequential region and start issuing advice.  Skip it this time
-			 * if the preadv() follows immediately, eg first block in stream.
-			 */
-			stream->seq_until_processed = stream->pending_read_blocknum;
-			if (stream->pinned_buffers > 0)
-				flags |= READ_BUFFERS_ISSUE_ADVICE;
-		}
-	}
-
-	/*
-	 * How many more buffers is this backend allowed?
-	 *
-	 * Forwarded buffers are already pinned and map to the leading blocks of
-	 * the pending read (the remaining portion of an earlier short read that
-	 * we're about to continue).  They are not counted in pinned_buffers, but
-	 * they are counted as pins already held by this backend according to the
-	 * buffer manager, so they must be added to the limit it grants us.
-	 */
-	if (stream->temporary)
-		buffer_limit = Min(GetAdditionalLocalPinLimit(), PG_INT16_MAX);
-	else
-		buffer_limit = Min(GetAdditionalPinLimit(), PG_INT16_MAX);
-	Assert(stream->forwarded_buffers <= stream->pending_read_nblocks);
-
-	buffer_limit += stream->forwarded_buffers;
-	buffer_limit = Min(buffer_limit, PG_INT16_MAX);
-
-	if (buffer_limit == 0 && stream->pinned_buffers == 0)
-		buffer_limit = 1;		/* guarantee progress */
-
-	/* Does the per-backend limit affect this read? */
-	nblocks = stream->pending_read_nblocks;
-	if (buffer_limit < nblocks)
-	{
-		int16		new_distance;
-
-		/* Shrink distance: no more look-ahead until buffers are released. */
-		new_distance = stream->pinned_buffers + buffer_limit;
-		if (stream->readahead_distance > new_distance)
-			stream->readahead_distance = new_distance;
-
-		/* Unless we have nothing to give the consumer, stop here. */
-		if (stream->pinned_buffers > 0)
-			return false;
-
-		/* A short read is required to make progress. */
-		nblocks = buffer_limit;
-	}
 
 	/*
 	 * We say how many blocks we want to read, but it may be smaller on return
@@ -442,10 +363,9 @@ read_stream_start_pending_read(ReadStream *stream)
 	io_index = stream->next_io_index;
 	while (stream->initialized_buffers < buffer_index + nblocks)
 		stream->buffers[stream->initialized_buffers++] = InvalidBuffer;
-	requested_nblocks = nblocks;
 	need_wait = StartReadBuffers(&stream->ios[io_index].op,
 								 &stream->buffers[buffer_index],
-								 stream->pending_read_blocknum,
+								 blocknum,
 								 &nblocks,
 								 flags);
 	stream->pinned_buffers += nblocks;
@@ -498,7 +418,7 @@ read_stream_start_pending_read(ReadStream *stream)
 			stream->next_io_index = 0;
 		Assert(stream->ios_in_progress < stream->max_ios);
 		stream->ios_in_progress++;
-		stream->seq_blocknum = stream->pending_read_blocknum + nblocks;
+		stream->seq_blocknum = blocknum + nblocks;
 
 		/* update I/O stats */
 		read_stream_count_io(stream, nblocks, stream->ios_in_progress);
@@ -541,7 +461,72 @@ read_stream_start_pending_read(ReadStream *stream)
 	Assert(buffer_index >= 0 && buffer_index < stream->queue_size);
 	stream->next_buffer_index = buffer_index;
 
-	/* Adjust the pending read to cover the remaining portion, if any. */
+	return nblocks;
+}
+
+/*
+ * Start as much of the pending read as the backend's pin budget allows.
+ * If we are short of pins, give the consumer what we have first.  When the
+ * queue is empty, allow at least one pin so the stream can make progress.
+ */
+static bool
+read_stream_start_pending_read(ReadStream *stream)
+{
+	int			nblocks = stream->pending_read_nblocks;
+	BlockNumber blocknum = stream->pending_read_blocknum;
+	int			buffer_limit;
+	int			flags;
+
+	Assert(nblocks > 0 && nblocks <= stream->io_combine_limit);
+	Assert(stream->pinned_buffers + nblocks <= stream->max_pinned_buffers);
+	Assert(stream->forwarded_buffers <= nblocks);
+
+	/* Do we need to issue read-ahead advice? */
+	flags = stream->read_buffers_flags;
+	if (stream->advice_enabled)
+	{
+		if (blocknum == stream->seq_blocknum)
+		{
+			/*
+			 * Sequential:  Issue advice until the preadv() calls have caught
+			 * up with the first advice issued for this sequential region, and
+			 * then stay out of the way of the kernel's own read-ahead.
+			 */
+			if (stream->seq_until_processed != InvalidBlockNumber)
+				flags |= READ_BUFFERS_ISSUE_ADVICE;
+		}
+		else
+		{
+			/*
+			 * Random jump:  Note the starting location of a new potential
+			 * sequential region and start issuing advice.  Skip it this time
+			 * if the preadv() follows immediately, eg first block in stream.
+			 */
+			stream->seq_until_processed = blocknum;
+			if (stream->pinned_buffers > 0)
+				flags |= READ_BUFFERS_ISSUE_ADVICE;
+		}
+	}
+
+	if (stream->temporary)
+		buffer_limit = Min(GetAdditionalLocalPinLimit(), PG_INT16_MAX);
+	else
+		buffer_limit = Min(GetAdditionalPinLimit(), PG_INT16_MAX);
+	/* Forwarded buffers are already pinned and do not need new pins. */
+	buffer_limit += stream->forwarded_buffers;
+	if (buffer_limit == 0 && stream->pinned_buffers == 0)
+		buffer_limit = 1;
+
+	if (buffer_limit < nblocks)
+	{
+		stream->readahead_distance = Min(stream->readahead_distance,
+										 stream->pinned_buffers + buffer_limit);
+		if (stream->pinned_buffers > 0)
+			return false;
+		nblocks = buffer_limit;
+	}
+
+	nblocks = read_stream_start_read(stream, blocknum, nblocks, flags);
 	stream->pending_read_blocknum += nblocks;
 	stream->pending_read_nblocks -= nblocks;
 
@@ -1020,6 +1005,130 @@ read_stream_begin_smgr_relation(int flags,
 }
 
 /*
+ * Wait for the I/O associated with the buffer at oldest_buffer_index (if
+ * any), update look-ahead bookkeeping, and advance oldest_buffer_index by one
+ * with wrap-around.  The caller is responsible for adjusting
+ * stream->pinned_buffers and for zapping queue slots.
+ */
+static void
+read_stream_wait_advance_oldest(ReadStream *stream)
+{
+	int16		oldest_buffer_index = stream->oldest_buffer_index;
+
+	/* Do we have to wait for an associated I/O first? */
+	if (stream->ios_in_progress > 0 &&
+		stream->ios[stream->oldest_io_index].buffer_index == oldest_buffer_index)
+	{
+		int16		io_index = stream->oldest_io_index;
+		bool		needed_wait;
+
+		/* Sanity check that we still agree on the buffers. */
+		Assert(stream->ios[io_index].op.buffers ==
+			   &stream->buffers[oldest_buffer_index]);
+
+		needed_wait = WaitReadBuffers(&stream->ios[io_index].op);
+
+		Assert(stream->ios_in_progress > 0);
+		stream->ios_in_progress--;
+		if (++stream->oldest_io_index == stream->max_ios)
+			stream->oldest_io_index = 0;
+
+		/*
+		 * If the IO was executed synchronously, we will never see
+		 * WaitReadBuffers() block. Treat it as if it did block. This is
+		 * particularly crucial when effective_io_concurrency=0 is used, as
+		 * all IO will be synchronous.  Without treating synchronous IO as
+		 * having waited, we'd never allow the distance to get large enough to
+		 * allow for IO combining, resulting in bad performance.
+		 */
+		if (stream->ios[io_index].op.flags & READ_BUFFERS_SYNCHRONOUSLY)
+			needed_wait = true;
+
+		/* Count it as a wait if we need to wait for IO */
+		if (needed_wait)
+			read_stream_count_wait(stream);
+
+		/*
+		 * Have the read-ahead distance ramp up rapidly after we needed to
+		 * wait for IO. We only increase the read-ahead-distance when we
+		 * needed to wait, to avoid increasing the distance further than
+		 * necessary, as looking ahead too far can be costly, both due to the
+		 * cost of unnecessarily pinning many buffers and due to doing IOs
+		 * that may never be consumed if the stream is ended/reset before
+		 * completion.
+		 *
+		 * If we did not need to wait, the current distance was evidently
+		 * sufficient.
+		 *
+		 * NB: Must not increase the distance if we already reached the end of
+		 * the stream, as stream->readahead_distance == 0 is used to keep
+		 * track of having reached the end.
+		 */
+		if (stream->readahead_distance > 0 && needed_wait)
+		{
+			/* wider temporary value, due to overflow risk */
+			int32		readahead_distance;
+
+			readahead_distance = stream->readahead_distance * 2;
+			readahead_distance = Min(readahead_distance, stream->max_pinned_buffers);
+			stream->readahead_distance = readahead_distance;
+		}
+
+		/*
+		 * As we needed IO, prevent distances from being reduced within our
+		 * maximum look-ahead window. This avoids collapsing distances too
+		 * quickly in workloads where most of the required blocks are cached,
+		 * but where the remaining IOs are a sufficient enough factor to cause
+		 * a substantial slowdown if executed synchronously.
+		 *
+		 * There are valid arguments for preventing decay for max_ios or for
+		 * max_pinned_buffers.  But the argument for max_pinned_buffers seems
+		 * clearer - if we can't see any misses within the maximum look-ahead
+		 * distance, we can't do any useful read-ahead.
+		 */
+		stream->distance_decay_holdoff = stream->max_pinned_buffers;
+
+		/*
+		 * Whether we needed to wait or not, allow for more IO combining if we
+		 * needed to do IO. The reason to do so independent of needing to wait
+		 * is that when the data is resident in the kernel page cache, IO
+		 * combining reduces the syscall / dispatch overhead, making it
+		 * worthwhile regardless of needing to wait.
+		 *
+		 * It is also important with io_uring as it will never signal the need
+		 * to wait for reads if all the data is in the page cache. There are
+		 * heuristics to deal with that in method_io_uring.c, but they only
+		 * work when the IO gets large enough.
+		 */
+		if (stream->combine_distance > 0 &&
+			stream->combine_distance < stream->io_combine_limit)
+		{
+			/* wider temporary value, due to overflow risk */
+			int32		combine_distance;
+
+			combine_distance = stream->combine_distance * 2;
+			combine_distance = Min(combine_distance, stream->io_combine_limit);
+			combine_distance = Min(combine_distance, stream->max_pinned_buffers);
+			stream->combine_distance = combine_distance;
+		}
+
+		/*
+		 * If we've reached the first block of a sequential region we're
+		 * issuing advice for, cancel that until the next jump.  The kernel
+		 * will see the sequential preadv() pattern starting here.
+		 */
+		if (stream->advice_enabled &&
+			stream->ios[io_index].op.blocknum == stream->seq_until_processed)
+			stream->seq_until_processed = InvalidBlockNumber;
+	}
+
+	/* Advance oldest buffer, with wrap-around. */
+	stream->oldest_buffer_index++;
+	if (stream->oldest_buffer_index == stream->queue_size)
+		stream->oldest_buffer_index = 0;
+}
+
+/*
  * Pull one pinned buffer out of a stream.  Each call returns successive
  * blocks in the order specified by the callback.  If per_buffer_data_size was
  * set to a non-zero size, *per_buffer_data receives a pointer to the extra
@@ -1179,112 +1288,8 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 
 	Assert(BufferIsValid(buffer));
 
-	/* Do we have to wait for an associated I/O first? */
-	if (stream->ios_in_progress > 0 &&
-		stream->ios[stream->oldest_io_index].buffer_index == oldest_buffer_index)
-	{
-		int16		io_index = stream->oldest_io_index;
-		bool		needed_wait;
-
-		/* Sanity check that we still agree on the buffers. */
-		Assert(stream->ios[io_index].op.buffers ==
-			   &stream->buffers[oldest_buffer_index]);
-
-		needed_wait = WaitReadBuffers(&stream->ios[io_index].op);
-
-		Assert(stream->ios_in_progress > 0);
-		stream->ios_in_progress--;
-		if (++stream->oldest_io_index == stream->max_ios)
-			stream->oldest_io_index = 0;
-
-		/*
-		 * If the IO was executed synchronously, we will never see
-		 * WaitReadBuffers() block. Treat it as if it did block. This is
-		 * particularly crucial when effective_io_concurrency=0 is used, as
-		 * all IO will be synchronous.  Without treating synchronous IO as
-		 * having waited, we'd never allow the distance to get large enough to
-		 * allow for IO combining, resulting in bad performance.
-		 */
-		if (stream->ios[io_index].op.flags & READ_BUFFERS_SYNCHRONOUSLY)
-			needed_wait = true;
-
-		/* Count it as a wait if we need to wait for IO */
-		if (needed_wait)
-			read_stream_count_wait(stream);
-
-		/*
-		 * Have the read-ahead distance ramp up rapidly after we needed to
-		 * wait for IO. We only increase the read-ahead-distance when we
-		 * needed to wait, to avoid increasing the distance further than
-		 * necessary, as looking ahead too far can be costly, both due to the
-		 * cost of unnecessarily pinning many buffers and due to doing IOs
-		 * that may never be consumed if the stream is ended/reset before
-		 * completion.
-		 *
-		 * If we did not need to wait, the current distance was evidently
-		 * sufficient.
-		 *
-		 * NB: Must not increase the distance if we already reached the end of
-		 * the stream, as stream->readahead_distance == 0 is used to keep
-		 * track of having reached the end.
-		 */
-		if (stream->readahead_distance > 0 && needed_wait)
-		{
-			/* wider temporary value, due to overflow risk */
-			int32		readahead_distance;
-
-			readahead_distance = stream->readahead_distance * 2;
-			readahead_distance = Min(readahead_distance, stream->max_pinned_buffers);
-			stream->readahead_distance = readahead_distance;
-		}
-
-		/*
-		 * As we needed IO, prevent distances from being reduced within our
-		 * maximum look-ahead window. This avoids collapsing distances too
-		 * quickly in workloads where most of the required blocks are cached,
-		 * but where the remaining IOs are a sufficient enough factor to cause
-		 * a substantial slowdown if executed synchronously.
-		 *
-		 * There are valid arguments for preventing decay for max_ios or for
-		 * max_pinned_buffers.  But the argument for max_pinned_buffers seems
-		 * clearer - if we can't see any misses within the maximum look-ahead
-		 * distance, we can't do any useful read-ahead.
-		 */
-		stream->distance_decay_holdoff = stream->max_pinned_buffers;
-
-		/*
-		 * Whether we needed to wait or not, allow for more IO combining if we
-		 * needed to do IO. The reason to do so independent of needing to wait
-		 * is that when the data is resident in the kernel page cache, IO
-		 * combining reduces the syscall / dispatch overhead, making it
-		 * worthwhile regardless of needing to wait.
-		 *
-		 * It is also important with io_uring as it will never signal the need
-		 * to wait for reads if all the data is in the page cache. There are
-		 * heuristics to deal with that in method_io_uring.c, but they only
-		 * work when the IO gets large enough.
-		 */
-		if (stream->combine_distance > 0 &&
-			stream->combine_distance < stream->io_combine_limit)
-		{
-			/* wider temporary value, due to overflow risk */
-			int32		combine_distance;
-
-			combine_distance = stream->combine_distance * 2;
-			combine_distance = Min(combine_distance, stream->io_combine_limit);
-			combine_distance = Min(combine_distance, stream->max_pinned_buffers);
-			stream->combine_distance = combine_distance;
-		}
-
-		/*
-		 * If we've reached the first block of a sequential region we're
-		 * issuing advice for, cancel that until the next jump.  The kernel
-		 * will see the sequential preadv() pattern starting here.
-		 */
-		if (stream->advice_enabled &&
-			stream->ios[io_index].op.blocknum == stream->seq_until_processed)
-			stream->seq_until_processed = InvalidBlockNumber;
-	}
+	/* Wait for any associated I/O and advance oldest_buffer_index. */
+	read_stream_wait_advance_oldest(stream);
 
 	/*
 	 * We must zap this queue entry, or else it would appear as a forwarded
@@ -1329,11 +1334,6 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 	/* Pin transferred to caller. */
 	Assert(stream->pinned_buffers > 0);
 	stream->pinned_buffers--;
-
-	/* Advance oldest buffer, with wrap-around. */
-	stream->oldest_buffer_index++;
-	if (stream->oldest_buffer_index == stream->queue_size)
-		stream->oldest_buffer_index = 0;
 
 	/* Prepare for the next call. */
 	read_stream_look_ahead(stream);
