@@ -16,18 +16,80 @@ $node->append_conf(
 io_method=worker
 io_worker_idle_timeout=0ms
 io_worker_launch_interval=0ms
-io_max_workers=32
+io_max_workers=2
+shared_buffers=512
+track_io_timing=on
 ));
 
 $node->start();
 
+test_io_worker_stats($node);
+
 # Test changing the number of I/O worker processes while also evaluating the
 # handling of their termination.
+$node->adjust_conf('postgresql.conf', 'io_max_workers', 32);
+$node->reload();
 test_number_of_io_workers_dynamic($node);
 
 $node->stop();
 
 done_testing();
+
+
+sub test_io_worker_stats
+{
+	my $node = shift;
+	my $psql = $node->background_psql('postgres');
+
+	# More than a quarter of shared_buffers, so that the scan uses bulkread.
+	# One block per read lets us check the exact number of reads as well.
+	$psql->query_safe(
+		q[
+		CREATE EXTENSION test_aio;
+		CREATE TABLE scan_me (i int) WITH (autovacuum_enabled = false);
+		SELECT grow_rel('scan_me', 256);
+		SET io_combine_limit = 1;
+		SET max_parallel_workers_per_gather = 0;
+	]);
+
+	foreach my $concurrency (0, 4)
+	{
+		$psql->query_safe(
+			qq[
+			SELECT evict_rel('scan_me');
+			SELECT pg_stat_reset_shared('io');
+			SET effective_io_concurrency = $concurrency;
+		]);
+		like(
+			$psql->query_safe(
+				'EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM scan_me'),
+			qr/shared (?:hit=\d+ )?read=256\b/,
+			"EXPLAIN counts all blocks with effective_io_concurrency=$concurrency"
+		);
+		$psql->query_safe('SELECT pg_stat_force_next_flush()');
+
+		# Workers publish independently of the issuing session.  Synchronous
+		# reads (including any queue fallbacks) belong to the client alone.
+		my $worker_reads = $concurrency ? '> 0' : '= 0';
+		ok( $node->poll_query_until(
+				'postgres', qq[
+			SELECT sum(reads) = 256
+			   AND sum(read_bytes) = pg_relation_size('scan_me')
+			   AND sum(reads) FILTER (WHERE backend_type = 'io worker') $worker_reads
+			FROM pg_stat_io WHERE object = 'relation' AND context = 'bulkread'
+			  AND backend_type IN ('client backend', 'io worker')]),
+			"reads are counted once with effective_io_concurrency=$concurrency"
+		);
+	}
+	# Both workers stay alive, so their individual counters are available too.
+	ok( $node->poll_query_until(
+			'postgres', q[
+		SELECT sum(io.reads) > 0 AND sum(io.read_bytes) > 0 AND sum(io.read_time) > 0
+		FROM pg_stat_activity a CROSS JOIN LATERAL pg_stat_get_backend_io(a.pid) io
+		WHERE a.backend_type = 'io worker' AND io.context = 'bulkread']),
+		'worker PIDs report executed reads, bytes and time');
+	$psql->quit();
+}
 
 
 sub test_number_of_io_workers_dynamic

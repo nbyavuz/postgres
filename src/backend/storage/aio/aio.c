@@ -214,6 +214,7 @@ pgaio_io_acquire_nb(struct ResourceOwnerData *resowner, PgAioReturn *ret)
 		Assert(ioh->owner_procno == MyProcNumber);
 
 		pgaio_io_update_state(ioh, PGAIO_HS_HANDED_OUT);
+		ioh->read_stats_context = IOCONTEXT_NUM_TYPES;
 		pgaio_my_backend->handed_out_io = ioh;
 
 		if (resowner)

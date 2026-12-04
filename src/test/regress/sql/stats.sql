@@ -792,6 +792,8 @@ SELECT sum(reads) AS io_sum_shared_before_reads
 -- Do this in a transaction to prevent spurious failures due to concurrent accesses to our newly
 -- rewritten table, e.g. by autovacuum.
 BEGIN;
+-- Flush this session's reads below without waiting for I/O worker statistics.
+SET LOCAL effective_io_concurrency = 0;
 ALTER TABLE test_io_shared SET TABLESPACE regress_tblspace;
 -- SELECT from the table so that the data is read into shared buffers and
 -- context 'normal', object 'relation' reads are counted.
@@ -893,7 +895,10 @@ INSERT INTO test_io_vac_strategy SELECT i, i from generate_series(1, 4500)i;
 VACUUM (FULL) test_io_vac_strategy;
 -- Use the minimum BUFFER_USAGE_LIMIT to cause reuses or evictions with the
 -- smallest table possible.
+-- As above, keep the reads in this session for the immediate stats check.
+SET maintenance_io_concurrency = 0;
 VACUUM (PARALLEL 0, BUFFER_USAGE_LIMIT 128) test_io_vac_strategy;
+RESET maintenance_io_concurrency;
 SELECT pg_stat_force_next_flush();
 SELECT sum(reuses) AS reuses, sum(reads) AS reads, sum(evictions) AS evictions
   FROM pg_stat_io WHERE context = 'vacuum' \gset io_sum_vac_strategy_after_

@@ -1833,9 +1833,8 @@ WaitReadBuffers(ReadBuffersOperation *operation)
 				needed_wait = true;
 
 				/*
-				 * This just accounts for the wait time. The IO operation
-				 * itself was already counted earlier in AsyncReadBuffers() --
-				 * either by us or by another backend if this is a foreign IO.
+				 * This just accounts for the wait time. The process issuing
+				 * or executing the read counts the operation itself.
 				 */
 				pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
 										io_start, 0, 0);
@@ -1950,6 +1949,7 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	BlockNumber blocknum = operation->blocknum + nblocks_done;
 	Buffer	   *io_buffers = &operation->buffers[nblocks_done];
 	int			io_buffers_len = 0;
+	bool		count_at_execution;
 	PgAioHandle *ioh;
 	uint32		ioh_flags = 0;
 	void	   *io_pages[MAX_IO_COMBINE_LIMIT];
@@ -2144,6 +2144,15 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 
 	pgaio_io_set_flag(ioh, ioh_flags);
 
+	/*
+	 * A read intended for a worker can still fall back to synchronous
+	 * execution at submission. Let the process doing the read count it.
+	 */
+	count_at_execution = io_method == IOMETHOD_WORKER &&
+		io_object == IOOBJECT_RELATION && !(ioh_flags & PGAIO_HF_SYNCHRONOUS);
+	if (count_at_execution)
+		pgaio_io_set_read_stats_context(ioh, io_context);
+
 	/* ---
 	 * Even though we're trying to issue IO asynchronously, track the time
 	 * in smgrstartreadv():
@@ -2157,8 +2166,11 @@ AsyncReadBuffers(ReadBuffersOperation *operation, int *nblocks_progress)
 	smgrstartreadv(ioh, operation->smgr, forknum,
 				   blocknum,
 				   io_pages, io_buffers_len);
-	pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
-							io_start, 1, io_buffers_len * BLCKSZ);
+	if (!count_at_execution)
+		pgstat_count_io_op_time(io_object, io_context, IOOP_READ,
+								io_start, 1, io_buffers_len * BLCKSZ);
+	else if (track_io_timing)
+		pgstat_count_io_op_time(io_object, io_context, IOOP_READ, io_start, 0, 0);
 
 	if (persistence == RELPERSISTENCE_TEMP)
 		pgBufferUsage.local_blks_read += io_buffers_len;

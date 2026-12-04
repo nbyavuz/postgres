@@ -121,7 +121,8 @@ pgstat_count_io_op_time(IOObject io_object, IOContext io_context, IOOp io_op,
 		INSTR_TIME_SET_CURRENT(io_time);
 		INSTR_TIME_SUBTRACT(io_time, start_time);
 
-		if (io_object != IOOBJECT_WAL)
+		/* Worker execution time is separate from the query's I/O time. */
+		if (io_object != IOOBJECT_WAL && !AmIoWorkerProcess())
 		{
 			if (io_op == IOOP_WRITE || io_op == IOOP_EXTEND)
 			{
@@ -395,6 +396,10 @@ pgstat_tracks_io_object(BackendType bktype, IOObject io_object,
 	if (!pgstat_tracks_io_bktype(bktype))
 		return false;
 
+	/* I/O workers currently service reads into shared buffers only. */
+	if (bktype == B_IO_WORKER)
+		return io_object == IOOBJECT_RELATION && io_context != IOCONTEXT_INIT;
+
 	/*
 	 * Currently, IO on IOOBJECT_WAL objects can only occur in the
 	 * IOCONTEXT_NORMAL and IOCONTEXT_INIT IOContexts.
@@ -507,6 +512,9 @@ pgstat_tracks_io_op(BackendType bktype, IOObject io_object,
 	/* if (io_context, io_object) will never collect stats, we're done */
 	if (!pgstat_tracks_io_object(bktype, io_object, io_context))
 		return false;
+
+	if (bktype == B_IO_WORKER)
+		return io_op == IOOP_READ;
 
 	/*
 	 * Some BackendTypes will not do certain IOOps.

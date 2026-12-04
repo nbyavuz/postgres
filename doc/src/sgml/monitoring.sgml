@@ -3056,6 +3056,17 @@ description | Waiting for a newly initialized WAL file to reach durable storage
    not tracked.
   </para>
 
+  <para>
+   With <xref linkend="guc-io-method"/> set to <literal>worker</literal>, a
+   shared buffer read performed by an I/O worker is counted under
+   <literal>io worker</literal>, in the I/O context of the requesting backend.
+   A read performed synchronously by the requesting backend is counted under
+   its own backend type.  The worker's <varname>read_time</varname> measures
+   time spent executing the read when <xref linkend="guc-track-io-timing"/>
+   is enabled for the worker.  The requesting backend separately measures its
+   own time spent issuing and waiting for the read; these times can overlap.
+  </para>
+
   <table id="pg-stat-io-view" xreflabel="pg_stat_io">
    <title><structname>pg_stat_io</structname> View</title>
    <tgroup cols="1">

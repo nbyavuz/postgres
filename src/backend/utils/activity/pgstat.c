@@ -781,7 +781,11 @@ pgstat_report_stat(bool force)
 	}
 	else
 	{
-		now = GetCurrentTransactionStopTimestamp();
+		/* Processes like I/O workers never finish a transaction. */
+		if (OidIsValid(MyDatabaseId))
+			now = GetCurrentTransactionStopTimestamp();
+		else
+			now = GetCurrentTimestamp();
 
 		if (pending_since > 0 &&
 			TimestampDifferenceExceeds(pending_since, now, PGSTAT_MAX_INTERVAL))

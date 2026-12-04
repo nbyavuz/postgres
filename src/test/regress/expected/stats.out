@@ -62,12 +62,8 @@ datachecksums worker|wal|init
 datachecksums worker|wal|normal
 io worker|relation|bulkread
 io worker|relation|bulkwrite
-io worker|relation|init
 io worker|relation|normal
 io worker|relation|vacuum
-io worker|temp relation|normal
-io worker|wal|init
-io worker|wal|normal
 slotsync worker|relation|bulkread
 slotsync worker|relation|bulkwrite
 slotsync worker|relation|init
@@ -105,7 +101,7 @@ walsummarizer|wal|init
 walsummarizer|wal|normal
 walwriter|wal|init
 walwriter|wal|normal
-(89 rows)
+(85 rows)
 \a
 -- List of registered statistics kinds.
 SELECT id, name, fixed_amount,
@@ -1726,6 +1722,8 @@ SELECT sum(reads) AS io_sum_shared_before_reads
 -- Do this in a transaction to prevent spurious failures due to concurrent accesses to our newly
 -- rewritten table, e.g. by autovacuum.
 BEGIN;
+-- Flush this session's reads below without waiting for I/O worker statistics.
+SET LOCAL effective_io_concurrency = 0;
 ALTER TABLE test_io_shared SET TABLESPACE regress_tblspace;
 -- SELECT from the table so that the data is read into shared buffers and
 -- context 'normal', object 'relation' reads are counted.
@@ -1888,7 +1886,10 @@ INSERT INTO test_io_vac_strategy SELECT i, i from generate_series(1, 4500)i;
 VACUUM (FULL) test_io_vac_strategy;
 -- Use the minimum BUFFER_USAGE_LIMIT to cause reuses or evictions with the
 -- smallest table possible.
+-- As above, keep the reads in this session for the immediate stats check.
+SET maintenance_io_concurrency = 0;
 VACUUM (PARALLEL 0, BUFFER_USAGE_LIMIT 128) test_io_vac_strategy;
+RESET maintenance_io_concurrency;
 SELECT pg_stat_force_next_flush();
  pg_stat_force_next_flush 
 --------------------------

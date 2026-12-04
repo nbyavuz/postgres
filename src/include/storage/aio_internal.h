@@ -129,6 +129,9 @@ struct PgAioHandle
 	 */
 	uint8		handle_data_len;
 
+	/* Shared buffer read to count at execution, or IOCONTEXT_NUM_TYPES */
+	uint8		read_stats_context;
+
 	/* XXX: could be optimized out with some pointer math */
 	int32		owner_procno;
 

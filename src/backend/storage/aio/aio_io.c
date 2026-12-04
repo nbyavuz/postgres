@@ -21,6 +21,7 @@
 #include "miscadmin.h"
 #include "storage/aio.h"
 #include "storage/aio_internal.h"
+#include "storage/bufmgr.h"
 #include "storage/fd.h"
 #include "utils/wait_event.h"
 
@@ -46,6 +47,19 @@ pgaio_io_get_iovec(PgAioHandle *ioh, struct iovec **iov)
 	*iov = &pgaio_ctl->iovecs[ioh->iovec_off];
 
 	return PG_IOV_MAX;
+}
+
+/*
+ * In worker mode the process that executes a shared buffer read also counts
+ * it.  Lower-level callers that bypass the buffer manager do not opt in.
+ */
+void
+pgaio_io_set_read_stats_context(PgAioHandle *ioh, IOContext io_context)
+{
+	Assert(ioh->state == PGAIO_HS_HANDED_OUT);
+	Assert(io_method == IOMETHOD_WORKER);
+	Assert((unsigned) io_context < IOCONTEXT_NUM_TYPES);
+	ioh->read_stats_context = io_context;
 }
 
 PgAioOp
@@ -117,8 +131,14 @@ pgaio_io_perform_synchronously(PgAioHandle *ioh)
 {
 	ssize_t		result = 0;
 	struct iovec *iov = &pgaio_ctl->iovecs[ioh->iovec_off];
+	bool		count_read = ioh->read_stats_context != IOCONTEXT_NUM_TYPES;
+	instr_time	io_start;
 
 	START_CRIT_SECTION();
+
+	/* The issuer already times synchronous execution and time spent waiting. */
+	if (count_read)
+		io_start = pgstat_prepare_io_time(AmIoWorkerProcess() && track_io_timing);
 
 	/* Perform IO. */
 	switch ((PgAioOp) ioh->op)
@@ -147,6 +167,13 @@ pgaio_io_perform_synchronously(PgAioHandle *ioh)
 	 */
 	Assert(result <= INT_MAX);
 	ioh->result = result < 0 ? -errno : result;
+
+	if (count_read)
+	{
+		Assert(ioh->op == PGAIO_OP_READV);
+		pgstat_count_io_op_time(IOOBJECT_RELATION, ioh->read_stats_context,
+								IOOP_READ, io_start, 1, Max(result, 0));
+	}
 
 	pgaio_io_process_completion(ioh, ioh->result);
 

@@ -18,6 +18,7 @@
 #ifndef AIO_H
 #define AIO_H
 
+#include "pgstat.h"
 #include "storage/aio_types.h"
 #include "storage/procnumber.h"
 
@@ -292,6 +293,7 @@ extern void pgaio_io_get_wref(PgAioHandle *ioh, PgAioWaitRef *iow);
 /* functions in aio_io.c */
 struct iovec;
 extern int	pgaio_io_get_iovec(PgAioHandle *ioh, struct iovec **iov);
+extern void pgaio_io_set_read_stats_context(PgAioHandle *ioh, IOContext io_context);
 
 extern PgAioOp pgaio_io_get_op(PgAioHandle *ioh);
 extern PgAioOpData *pgaio_io_get_op_data(PgAioHandle *ioh);

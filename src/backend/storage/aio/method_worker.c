@@ -32,6 +32,7 @@
 
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
+#include "pgstat.h"
 #include "port/pg_bitutils.h"
 #include "postmaster/auxprocess.h"
 #include "postmaster/interrupt.h"
@@ -768,6 +769,7 @@ IoWorkerMain(const void *startup_data, size_t startup_data_len)
 		int			worker = -1;
 		int			queue_depth = 0;
 		bool		maybe_grow = false;
+		long		stats_timeout = pgstat_report_stat(false);
 
 		/*
 		 * Try to get a job to do.
@@ -967,6 +969,7 @@ IoWorkerMain(const void *startup_data, size_t startup_data_len)
 			if (io_worker_idle_timeout == -1)
 			{
 				/* Never time out. */
+				idle_timeout_abs = 0;
 				timeout_ms = -1;
 			}
 			else
@@ -1010,14 +1013,18 @@ IoWorkerMain(const void *startup_data, size_t startup_data_len)
 			set_ps_display(cmd);
 #endif
 
+			/* Publish pending stats even if no more requests arrive. */
+			if (stats_timeout > 0 && (timeout_ms < 0 || stats_timeout < timeout_ms))
+				timeout_ms = stats_timeout;
+
 			if (WaitLatch(MyLatch, WL_LATCH_SET | WL_EXIT_ON_PM_DEATH | WL_TIMEOUT,
 						  timeout_ms,
 						  WAIT_EVENT_IO_WORKER_MAIN) == WL_TIMEOUT)
 			{
 				/* WL_TIMEOUT */
-				if (pgaio_worker_can_timeout())
-					if (GetCurrentTimestamp() >= idle_timeout_abs)
-						break;
+				if (idle_timeout_abs != 0 && pgaio_worker_can_timeout() &&
+					GetCurrentTimestamp() >= idle_timeout_abs)
+					break;
 			}
 			else
 			{

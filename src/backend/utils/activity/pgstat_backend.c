@@ -451,7 +451,6 @@ pgstat_tracks_backend_bktype(BackendType bktype)
 		case B_LOGGER:
 		case B_BG_WRITER:
 		case B_CHECKPOINTER:
-		case B_IO_WORKER:
 		case B_STARTUP:
 		case B_DATACHECKSUMSWORKER_LAUNCHER:
 		case B_DATACHECKSUMSWORKER_WORKER:
@@ -460,6 +459,7 @@ pgstat_tracks_backend_bktype(BackendType bktype)
 		case B_AUTOVAC_WORKER:
 		case B_BACKEND:
 		case B_BG_WORKER:
+		case B_IO_WORKER:
 		case B_STANDALONE_BACKEND:
 		case B_SLOTSYNC_WORKER:
 		case B_WAL_RECEIVER:
