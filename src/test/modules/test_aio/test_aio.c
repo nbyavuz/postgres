@@ -896,7 +896,7 @@ read_stream_for_blocks(PG_FUNCTION_ARGS)
 			elog(ERROR, "read_stream_next_buffer() call %d is unexpectedly invalid", i);
 
 		values[0] = Int32GetDatum(i);
-		values[1] = UInt32GetDatum(stream_data.blocks[i]);
+		values[1] = UInt32GetDatum(BufferGetBlockNumber(buf));
 		values[2] = UInt32GetDatum(buf);
 
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values, nulls);
