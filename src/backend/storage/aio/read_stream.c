@@ -306,6 +306,39 @@ read_stream_unget_block(ReadStream *stream, BlockNumber blocknum)
 	stream->buffered_blocknum = blocknum;
 }
 
+#ifdef USE_ASSERT_CHECKING
+/* Check the queue slots for an upcoming read. */
+static void
+read_stream_check_buffer_range(ReadStream *stream, BlockNumber blocknum,
+							   int nblocks)
+{
+	/* We had better not be overwriting an existing pinned buffer. */
+	if (stream->pinned_buffers > 0)
+		Assert(stream->next_buffer_index != stream->oldest_buffer_index);
+	else
+		Assert(stream->next_buffer_index == stream->oldest_buffer_index);
+
+	/*
+	 * Pinned buffers forwarded by a preceding StartReadBuffers() call that
+	 * had to split the operation should match the leading blocks of this
+	 * following StartReadBuffers() call.
+	 */
+	Assert(stream->forwarded_buffers <= nblocks);
+	for (int i = 0; i < stream->forwarded_buffers; ++i)
+		Assert(BufferGetBlockNumber(stream->buffers[stream->next_buffer_index + i]) ==
+			   blocknum + i);
+
+	/*
+	 * Check that we've cleared the queue/overflow entries corresponding to
+	 * the rest of the blocks covered by this read, unless it's the first go
+	 * around and we haven't even initialized them yet.
+	 */
+	for (int i = stream->forwarded_buffers; i < nblocks; ++i)
+		Assert(stream->next_buffer_index + i >= stream->initialized_buffers ||
+			   stream->buffers[stream->next_buffer_index + i] == InvalidBuffer);
+}
+#endif
+
 /*
  * Start as much of the current pending read as we can.  If we have to split it
  * because of the per-backend buffer limit, or the buffer manager decides to
@@ -338,30 +371,8 @@ read_stream_start_pending_read(ReadStream *stream)
 		   stream->max_pinned_buffers);
 
 #ifdef USE_ASSERT_CHECKING
-	/* We had better not be overwriting an existing pinned buffer. */
-	if (stream->pinned_buffers > 0)
-		Assert(stream->next_buffer_index != stream->oldest_buffer_index);
-	else
-		Assert(stream->next_buffer_index == stream->oldest_buffer_index);
-
-	/*
-	 * Pinned buffers forwarded by a preceding StartReadBuffers() call that
-	 * had to split the operation should match the leading blocks of this
-	 * following StartReadBuffers() call.
-	 */
-	Assert(stream->forwarded_buffers <= stream->pending_read_nblocks);
-	for (int i = 0; i < stream->forwarded_buffers; ++i)
-		Assert(BufferGetBlockNumber(stream->buffers[stream->next_buffer_index + i]) ==
-			   stream->pending_read_blocknum + i);
-
-	/*
-	 * Check that we've cleared the queue/overflow entries corresponding to
-	 * the rest of the blocks covered by this read, unless it's the first go
-	 * around and we haven't even initialized them yet.
-	 */
-	for (int i = stream->forwarded_buffers; i < stream->pending_read_nblocks; ++i)
-		Assert(stream->next_buffer_index + i >= stream->initialized_buffers ||
-			   stream->buffers[stream->next_buffer_index + i] == InvalidBuffer);
+	read_stream_check_buffer_range(stream, stream->pending_read_blocknum,
+								   stream->pending_read_nblocks);
 #endif
 
 	/* Do we need to issue read-ahead advice? */
