@@ -1162,6 +1162,15 @@ read_stream_wait_oldest_buffer(ReadStream *stream)
 		read_stream_wait_oldest_io(stream);
 }
 
+/* Advance oldest buffer, with wrap-around. */
+static inline void
+read_stream_advance_oldest_buffer(ReadStream *stream)
+{
+	stream->oldest_buffer_index++;
+	if (stream->oldest_buffer_index == stream->queue_size)
+		stream->oldest_buffer_index = 0;
+}
+
 /*
  * Pull one pinned buffer out of a stream.  Each call returns successive
  * blocks in the order specified by the callback.  If per_buffer_data_size was
@@ -1368,10 +1377,7 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 	Assert(stream->pinned_buffers > 0);
 	stream->pinned_buffers--;
 
-	/* Advance oldest buffer, with wrap-around. */
-	stream->oldest_buffer_index++;
-	if (stream->oldest_buffer_index == stream->queue_size)
-		stream->oldest_buffer_index = 0;
+	read_stream_advance_oldest_buffer(stream);
 
 	/* Prepare for the next call. */
 	read_stream_look_ahead(stream);
