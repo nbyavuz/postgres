@@ -340,107 +340,23 @@ read_stream_check_buffer_range(ReadStream *stream, BlockNumber blocknum,
 #endif
 
 /*
- * Start as much of the current pending read as we can.  If we have to split it
- * because of the per-backend buffer limit, or the buffer manager decides to
- * split it, then the pending read is adjusted to hold the remaining portion.
- *
- * We can always start a read of at least size one if we have no progress yet.
- * Otherwise it's possible that we can't start a read at all because of a lack
- * of buffers, and then false is returned.  Buffer shortages also reduce the
- * distance to a level that prevents look-ahead until buffers are released.
+ * Queue one ascending read and return the number of blocks accepted by the
+ * buffer manager.  It may split the read and forward pins to the next call.
  */
-static bool
-read_stream_start_pending_read(ReadStream *stream)
+static int
+read_stream_start_read(ReadStream *stream, BlockNumber blocknum, int nblocks,
+					   int flags)
 {
 	bool		need_wait;
 	int			requested_nblocks;
-	int			nblocks;
-	int			flags;
 	int			forwarded;
 	int16		io_index;
 	int16		overflow;
 	int16		buffer_index;
-	int			buffer_limit;
 
-	/* This should only be called with a pending read. */
-	Assert(stream->pending_read_nblocks > 0);
-	Assert(stream->pending_read_nblocks <= stream->io_combine_limit);
-
-	/* We had better not exceed the per-stream buffer limit with this read. */
-	Assert(stream->pinned_buffers + stream->pending_read_nblocks <=
-		   stream->max_pinned_buffers);
-
-#ifdef USE_ASSERT_CHECKING
-	read_stream_check_buffer_range(stream, stream->pending_read_blocknum,
-								   stream->pending_read_nblocks);
-#endif
-
-	/* Do we need to issue read-ahead advice? */
-	flags = stream->read_buffers_flags;
-	if (stream->advice_enabled)
-	{
-		if (stream->pending_read_blocknum == stream->seq_blocknum)
-		{
-			/*
-			 * Sequential:  Issue advice until the preadv() calls have caught
-			 * up with the first advice issued for this sequential region, and
-			 * then stay out of the way of the kernel's own read-ahead.
-			 */
-			if (stream->seq_until_processed != InvalidBlockNumber)
-				flags |= READ_BUFFERS_ISSUE_ADVICE;
-		}
-		else
-		{
-			/*
-			 * Random jump:  Note the starting location of a new potential
-			 * sequential region and start issuing advice.  Skip it this time
-			 * if the preadv() follows immediately, eg first block in stream.
-			 */
-			stream->seq_until_processed = stream->pending_read_blocknum;
-			if (stream->pinned_buffers > 0)
-				flags |= READ_BUFFERS_ISSUE_ADVICE;
-		}
-	}
-
-	/*
-	 * How many more buffers is this backend allowed?
-	 *
-	 * Forwarded buffers are already pinned and map to the leading blocks of
-	 * the pending read (the remaining portion of an earlier short read that
-	 * we're about to continue).  They are not counted in pinned_buffers, but
-	 * they are counted as pins already held by this backend according to the
-	 * buffer manager, so they must be added to the limit it grants us.
-	 */
-	if (stream->temporary)
-		buffer_limit = Min(GetAdditionalLocalPinLimit(), PG_INT16_MAX);
-	else
-		buffer_limit = Min(GetAdditionalPinLimit(), PG_INT16_MAX);
-	Assert(stream->forwarded_buffers <= stream->pending_read_nblocks);
-
-	buffer_limit += stream->forwarded_buffers;
-	buffer_limit = Min(buffer_limit, PG_INT16_MAX);
-
-	if (buffer_limit == 0 && stream->pinned_buffers == 0)
-		buffer_limit = 1;		/* guarantee progress */
-
-	/* Does the per-backend limit affect this read? */
-	nblocks = stream->pending_read_nblocks;
-	if (buffer_limit < nblocks)
-	{
-		int16		new_distance;
-
-		/* Shrink distance: no more look-ahead until buffers are released. */
-		new_distance = stream->pinned_buffers + buffer_limit;
-		if (stream->readahead_distance > new_distance)
-			stream->readahead_distance = new_distance;
-
-		/* Unless we have nothing to give the consumer, stop here. */
-		if (stream->pinned_buffers > 0)
-			return false;
-
-		/* A short read is required to make progress. */
-		nblocks = buffer_limit;
-	}
+	Assert(nblocks > 0 && nblocks <= stream->io_combine_limit);
+	Assert(stream->pinned_buffers + nblocks <= stream->max_pinned_buffers);
+	Assert(stream->ios_in_progress < stream->max_ios);
 
 	/*
 	 * We say how many blocks we want to read, but it may be smaller on return
@@ -456,7 +372,7 @@ read_stream_start_pending_read(ReadStream *stream)
 	requested_nblocks = nblocks;
 	need_wait = StartReadBuffers(&stream->ios[io_index].op,
 								 &stream->buffers[buffer_index],
-								 stream->pending_read_blocknum,
+								 blocknum,
 								 &nblocks,
 								 flags);
 	stream->pinned_buffers += nblocks;
@@ -509,7 +425,7 @@ read_stream_start_pending_read(ReadStream *stream)
 			stream->next_io_index = 0;
 		Assert(stream->ios_in_progress < stream->max_ios);
 		stream->ios_in_progress++;
-		stream->seq_blocknum = stream->pending_read_blocknum + nblocks;
+		stream->seq_blocknum = blocknum + nblocks;
 
 		/* update I/O stats */
 		read_stream_count_io(stream, nblocks, stream->ios_in_progress);
@@ -551,6 +467,106 @@ read_stream_start_pending_read(ReadStream *stream)
 		buffer_index -= stream->queue_size;
 	Assert(buffer_index >= 0 && buffer_index < stream->queue_size);
 	stream->next_buffer_index = buffer_index;
+
+	return nblocks;
+}
+
+/*
+ * Start as much of the current pending read as we can.  If we have to split it
+ * because of the per-backend buffer limit, or the buffer manager decides to
+ * split it, then the pending read is adjusted to hold the remaining portion.
+ *
+ * We can always start a read of at least size one if we have no progress yet.
+ * Otherwise it's possible that we can't start a read at all because of a lack
+ * of buffers, and then false is returned.  Buffer shortages also reduce the
+ * distance to a level that prevents look-ahead until buffers are released.
+ */
+static bool
+read_stream_start_pending_read(ReadStream *stream)
+{
+	int			nblocks = stream->pending_read_nblocks;
+	BlockNumber blocknum = stream->pending_read_blocknum;
+	int			buffer_limit;
+	int			flags;
+
+	/* This should only be called with a pending read. */
+	Assert(nblocks > 0);
+	Assert(nblocks <= stream->io_combine_limit);
+
+	/* We had better not exceed the per-stream buffer limit with this read. */
+	Assert(stream->pinned_buffers + nblocks <= stream->max_pinned_buffers);
+
+#ifdef USE_ASSERT_CHECKING
+	read_stream_check_buffer_range(stream, blocknum, nblocks);
+#endif
+
+	/* Do we need to issue read-ahead advice? */
+	flags = stream->read_buffers_flags;
+	if (stream->advice_enabled)
+	{
+		if (blocknum == stream->seq_blocknum)
+		{
+			/*
+			 * Sequential:  Issue advice until the preadv() calls have caught
+			 * up with the first advice issued for this sequential region, and
+			 * then stay out of the way of the kernel's own read-ahead.
+			 */
+			if (stream->seq_until_processed != InvalidBlockNumber)
+				flags |= READ_BUFFERS_ISSUE_ADVICE;
+		}
+		else
+		{
+			/*
+			 * Random jump:  Note the starting location of a new potential
+			 * sequential region and start issuing advice.  Skip it this time
+			 * if the preadv() follows immediately, eg first block in stream.
+			 */
+			stream->seq_until_processed = blocknum;
+			if (stream->pinned_buffers > 0)
+				flags |= READ_BUFFERS_ISSUE_ADVICE;
+		}
+	}
+
+	/*
+	 * How many more buffers is this backend allowed?
+	 *
+	 * Forwarded buffers are already pinned and map to the leading blocks of
+	 * the pending read (the remaining portion of an earlier short read that
+	 * we're about to continue).  They are not counted in pinned_buffers, but
+	 * they are counted as pins already held by this backend according to the
+	 * buffer manager, so they must be added to the limit it grants us.
+	 */
+	if (stream->temporary)
+		buffer_limit = Min(GetAdditionalLocalPinLimit(), PG_INT16_MAX);
+	else
+		buffer_limit = Min(GetAdditionalPinLimit(), PG_INT16_MAX);
+	Assert(stream->forwarded_buffers <= stream->pending_read_nblocks);
+
+	buffer_limit += stream->forwarded_buffers;
+	buffer_limit = Min(buffer_limit, PG_INT16_MAX);
+
+	if (buffer_limit == 0 && stream->pinned_buffers == 0)
+		buffer_limit = 1;		/* guarantee progress */
+
+	/* Does the per-backend limit affect this read? */
+	if (buffer_limit < nblocks)
+	{
+		int16		new_distance;
+
+		/* Shrink distance: no more look-ahead until buffers are released. */
+		new_distance = stream->pinned_buffers + buffer_limit;
+		if (stream->readahead_distance > new_distance)
+			stream->readahead_distance = new_distance;
+
+		/* Unless we have nothing to give the consumer, stop here. */
+		if (stream->pinned_buffers > 0)
+			return false;
+
+		/* A short read is required to make progress. */
+		nblocks = buffer_limit;
+	}
+
+	nblocks = read_stream_start_read(stream, blocknum, nblocks, flags);
 
 	/* Adjust the pending read to cover the remaining portion, if any. */
 	stream->pending_read_blocknum += nblocks;
