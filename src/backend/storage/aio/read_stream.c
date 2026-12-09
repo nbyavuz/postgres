@@ -1171,6 +1171,49 @@ read_stream_advance_oldest_buffer(ReadStream *stream)
 		stream->oldest_buffer_index = 0;
 }
 
+/* Transfer a ready buffer and its per-buffer data to the caller. */
+static inline Buffer
+read_stream_take_buffer(ReadStream *stream, int16 buffer_index,
+						void **per_buffer_data)
+{
+	Buffer		buffer = stream->buffers[buffer_index];
+
+	Assert(BufferIsValid(buffer));
+	if (per_buffer_data)
+		*per_buffer_data = get_per_buffer_data(stream, buffer_index);
+
+	/* Don't mistake this entry or its overflow copy for a forwarded pin. */
+	stream->buffers[buffer_index] = InvalidBuffer;
+	if (buffer_index < stream->io_combine_limit - 1)
+		stream->buffers[stream->queue_size + buffer_index] = InvalidBuffer;
+
+#if defined(CLOBBER_FREED_MEMORY) || defined(USE_VALGRIND)
+
+	/*
+	 * The previous call's per-buffer data is no longer valid.  The spare
+	 * queue entry ensures that the previous slot is unoccupied.
+	 */
+	if (stream->per_buffer_data)
+	{
+		int16		prev_index = buffer_index == 0 ? stream->queue_size - 1 : buffer_index - 1;
+		void	   *prev_data = get_per_buffer_data(stream, prev_index);
+
+#ifdef CLOBBER_FREED_MEMORY
+		/* This also tells Valgrind the memory is "noaccess". */
+		wipe_mem(prev_data, stream->per_buffer_data_size);
+#else
+		VALGRIND_MAKE_MEM_NOACCESS(prev_data, stream->per_buffer_data_size);
+#endif
+	}
+#endif
+
+	read_stream_count_prefetch(stream);
+	Assert(stream->pinned_buffers > 0);
+	stream->pinned_buffers--;
+
+	return buffer;
+}
+
 /*
  * Pull one pinned buffer out of a stream.  Each call returns successive
  * blocks in the order specified by the callback.  If per_buffer_data_size was
@@ -1325,58 +1368,8 @@ read_stream_next_buffer(ReadStream *stream, void **per_buffer_data)
 	oldest_buffer_index = stream->oldest_buffer_index;
 	Assert(oldest_buffer_index >= 0 &&
 		   oldest_buffer_index < stream->queue_size);
-	buffer = stream->buffers[oldest_buffer_index];
-	if (per_buffer_data)
-		*per_buffer_data = get_per_buffer_data(stream, oldest_buffer_index);
-
-	Assert(BufferIsValid(buffer));
-
 	read_stream_wait_oldest_buffer(stream);
-
-	/*
-	 * We must zap this queue entry, or else it would appear as a forwarded
-	 * buffer.  If it's potentially in the overflow zone (ie from a
-	 * multi-block I/O that wrapped around the queue), also zap the copy.
-	 */
-	stream->buffers[oldest_buffer_index] = InvalidBuffer;
-	if (oldest_buffer_index < stream->io_combine_limit - 1)
-		stream->buffers[stream->queue_size + oldest_buffer_index] =
-			InvalidBuffer;
-
-#if defined(CLOBBER_FREED_MEMORY) || defined(USE_VALGRIND)
-
-	/*
-	 * The caller will get access to the per-buffer data, until the next call.
-	 * We wipe the one before, which is never occupied because queue_size
-	 * allowed one extra element.  This will hopefully trip up client code
-	 * that is holding a dangling pointer to it.
-	 */
-	if (stream->per_buffer_data)
-	{
-		void	   *prev_per_buffer_data;
-
-		prev_per_buffer_data = get_per_buffer_data(stream,
-												   oldest_buffer_index == 0 ?
-												   stream->queue_size - 1 :
-												   oldest_buffer_index - 1);
-
-#if defined(CLOBBER_FREED_MEMORY)
-		/* This also tells Valgrind the memory is "noaccess". */
-		wipe_mem(prev_per_buffer_data, stream->per_buffer_data_size);
-#elif defined(USE_VALGRIND)
-		/* Tell it ourselves. */
-		VALGRIND_MAKE_MEM_NOACCESS(prev_per_buffer_data,
-								   stream->per_buffer_data_size);
-#endif
-	}
-#endif
-
-	read_stream_count_prefetch(stream);
-
-	/* Pin transferred to caller. */
-	Assert(stream->pinned_buffers > 0);
-	stream->pinned_buffers--;
-
+	buffer = read_stream_take_buffer(stream, oldest_buffer_index, per_buffer_data);
 	read_stream_advance_oldest_buffer(stream);
 
 	/* Prepare for the next call. */
