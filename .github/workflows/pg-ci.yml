@@ -198,6 +198,10 @@ jobs:
       compilerwarnings: ${{ steps.os.outputs.compilerwarnings }}
       sanitycheck: ${{ steps.os.outputs.sanitycheck }}
 
+      # A focused test selection can be a single test or specify its own
+      # suites. Run it as given on one Windows VM.
+      windows_slices: ${{ env.MTEST_TARGET && '[1]' || '[1, 2]' }}
+
       # What runners to run on:
       #
       # To allow over-riding what runners jobs use, we allow setting
@@ -861,12 +865,11 @@ jobs:
 
   # Job: Windows - Visual Studio
   #
-  # If we were to execute tests in this job serially, this would be the
-  # slowest job by a good margin. To avoid that, use a matrix in combination
-  # with meson test's --slice SLICE/NUM_SLICES mechanism to split the tests
-  # across two runners.
+  # Meson's --slice splits by test count. Instead, group suites by measured
+  # Windows VS test time, keeping expensive suites such as pg_rewind and
+  # pg_upgrade on separate VMs.
   windows-vs:
-    name: Windows - Visual Studio - Slice ${{ matrix.slice}}/${{ matrix.num_slices}}
+    name: Windows - Visual Studio - Slice ${{ matrix.slice }}/${{ strategy.job-total }}
     needs: [setup, sanity-check]
     if: |
       !cancelled() &&
@@ -882,13 +885,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        num_slices: [2]
-        slice: [1, 2]
+        slice: ${{ fromJSON(needs.setup.outputs.windows_slices) }}
 
     env:
       # Avoid port conflicts between concurrent tap tests
       PG_TEST_USE_UNIX_SOCKETS: 1
       TAR: "c:/windows/system32/tar.exe"
+
+      # Use --suite on slice 1 and --no-suite on slice 2 so that new suites
+      # are covered without updating this list.
+      WINDOWS_SLICE_SUITES: >-
+        {0} amcheck {0} isolation {0} pg_rewind {0} pgbench
+        {0} recovery {0} subscription {0} test_plan_advice
 
       MESON_FEATURES: >-
         -Dauto_features=disabled
@@ -1065,11 +1073,9 @@ jobs:
 
       - name: Test world
         env:
-          # As described at the top of the task, split the tests across two
-          # runners for performance.  It's not the prettiest to implement this
-          # by prepending to MTEST_TARGET, but a more complicated solution
-          # doesn't seem worth it.
-          MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
+          MTEST_TARGET: >-
+            ${{ env.MTEST_TARGET || format(env.WINDOWS_SLICE_SUITES,
+                                           case(matrix.slice == 1, '--suite', '--no-suite')) }}
           ADDITIONAL_SETUP: |
             call "%VCVARSALL%" x64
         run: *meson_test_world_cmd
