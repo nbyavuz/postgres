@@ -5423,9 +5423,8 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
           connecting to the sending server via streaming replication to control
           resource removal on the upstream node
           (see <xref linkend="streaming-replication-slots"/>).
-          After a streaming failure, the standby also uses this slot to
-          report replay progress from the archive or local <filename>pg_wal</filename>
-          (see <xref linkend="standby-server-operation"/>).
+          The standby also uses this slot for archive replay feedback if
+          <xref linkend="guc-archive-replay-feedback-interval"/> is enabled.
           This parameter can only be set in the <filename>postgresql.conf</filename>
           file or on the server command line.
           If this parameter is changed while the WAL receiver process is running,
@@ -5550,7 +5549,7 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
       <listitem>
       <para>
        Specifies the minimum frequency for the WAL receiver
-       process on the standby to send information about replication progress
+       process on a streaming standby to send information about replication progress
        to the primary or upstream standby, where it can be seen using the
        <link linkend="monitoring-pg-stat-replication-view">
        <structname>pg_stat_replication</structname></link>
@@ -5570,6 +5569,31 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
        the <filename>postgresql.conf</filename> file or on the server
        command line.
       </para>
+      </listitem>
+     </varlistentry>
+
+     <varlistentry id="guc-archive-replay-feedback-interval" xreflabel="archive_replay_feedback_interval">
+      <term><varname>archive_replay_feedback_interval</varname> (<type>integer</type>)
+      <indexterm><primary><varname>archive_replay_feedback_interval</varname> configuration parameter</primary></indexterm>
+      </term>
+      <listitem>
+       <para>
+        Sets the interval between replay reports while a standby reads WAL
+        from the archive or local <filename>pg_wal</filename> after a failed
+        streaming attempt (see <xref linkend="standby-server-operation"/>).
+        The default, zero, disables these reports.  A positive value requires
+        <xref linkend="guc-primary-conninfo"/> and <xref linkend="guc-primary-slot-name"/>
+        to have an effect.  The connection uses one of the upstream's
+        <xref linkend="guc-max-wal-senders"/> and keeps the physical slot active.
+        Reports continue even if <xref linkend="guc-wal-receiver-status-interval"/>
+        is zero.  The upstream can request an earlier reply.
+       </para>
+       <para>
+        If specified without units, the value is taken as seconds.  This
+        parameter can only be set in the <filename>postgresql.conf</filename>
+        file or on the server command line.  Reloading a value of zero closes
+        the feedback connection without interrupting WAL streaming.
+       </para>
       </listitem>
      </varlistentry>
 

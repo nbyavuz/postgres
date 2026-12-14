@@ -26,6 +26,7 @@
 
 /* user-settable parameters */
 extern PGDLLIMPORT int wal_receiver_status_interval;
+extern PGDLLIMPORT int archive_replay_feedback_interval;
 extern PGDLLIMPORT int wal_receiver_timeout;
 extern PGDLLIMPORT bool hot_standby_feedback;
 

@@ -93,6 +93,7 @@
  * synchronization.)
  */
 int			wal_receiver_status_interval;
+int			archive_replay_feedback_interval;
 int			wal_receiver_timeout;
 bool		hot_standby_feedback;
 
@@ -573,12 +574,6 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 
 				/* Process any requests or signals received recently */
 				CHECK_FOR_INTERRUPTS();
-				if (feedbackOnly && WalRcvGetState() == WALRCV_STOPPING)
-				{
-					walrcv_endfeedback(wrconn);
-					proc_exit(0);
-				}
-
 				if (ConfigReloadPending)
 				{
 					ConfigReloadPending = false;
@@ -591,6 +586,17 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 						XLogWalRcvSendReply(true, false, false);
 					else
 						XLogWalRcvSendHSFeedback(true);
+				}
+
+				/*
+				 * Startup may be blocked applying a record when feedback is
+				 * disabled.
+				 */
+				if (feedbackOnly && (archive_replay_feedback_interval == 0 ||
+									 WalRcvGetState() == WALRCV_STOPPING))
+				{
+					walrcv_endfeedback(wrconn);
+					proc_exit(0);
 				}
 
 				/* See if we can read data immediately */
@@ -1296,7 +1302,13 @@ XLogWalRcvSendReply(bool force, bool requestReply, bool checkApply)
 	 * startup process has requested an apply notification.  Backends waiting
 	 * with synchronous_commit = remote_apply depend on these notifications.
 	 */
-	if (!force && !checkApply && wal_receiver_status_interval <= 0)
+	if (feedbackOnly)
+	{
+		/* Startup may still be stopping this receiver after a reload. */
+		if (archive_replay_feedback_interval == 0)
+			return;
+	}
+	else if (!force && !checkApply && wal_receiver_status_interval <= 0)
 		return;
 
 	/* Get current timestamp. */
@@ -1563,10 +1575,13 @@ WalRcvComputeNextWakeup(WalRcvWakeupReason reason, TimestampTz now)
 				wakeup[reason] = TimestampTzPlusSeconds(now, wal_receiver_status_interval);
 			break;
 		case WALRCV_WAKEUP_REPLY:
-			if (wal_receiver_status_interval <= 0)
-				wakeup[reason] = TIMESTAMP_INFINITY;
-			else
-				wakeup[reason] = TimestampTzPlusSeconds(now, wal_receiver_status_interval);
+			{
+				int			interval = feedbackOnly ? archive_replay_feedback_interval :
+					wal_receiver_status_interval;
+
+				wakeup[reason] = interval > 0 ?
+					TimestampTzPlusSeconds(now, interval) : TIMESTAMP_INFINITY;
+			}
 			break;
 			/* there's intentionally no default: here */
 	}

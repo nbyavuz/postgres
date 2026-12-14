@@ -95,6 +95,16 @@
   options => 'archive_mode_options',
 },
 
+{ name => 'archive_replay_feedback_interval', type => 'int', context => 'PGC_SIGHUP', group => 'REPLICATION_STANDBY',
+  short_desc => 'Sets the interval between standby replay reports during archive recovery.',
+  long_desc => '0 disables archive replay feedback.',
+  flags => 'GUC_UNIT_S',
+  variable => 'archive_replay_feedback_interval',
+  boot_val => '0',
+  min => '0',
+  max => 'INT_MAX / 1000',
+},
+
 { name => 'archive_timeout', type => 'int', context => 'PGC_SIGHUP', group => 'WAL_ARCHIVING',
   short_desc => 'Sets the amount of time to wait before forcing a switch to the next WAL file.',
   long_desc => '0 disables the timeout.',

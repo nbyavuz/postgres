@@ -14,6 +14,7 @@ $primary->init(allows_streaming => 'logical', has_archiving => 1);
 $primary->append_conf(
 	'postgresql.conf', qq(
 wal_keep_size = '128MB'
+wal_sender_timeout = 0
 autovacuum = off
 synchronized_standby_slots = 'feedback'
 ));
@@ -57,6 +58,7 @@ hot_standby_feedback = off
 recovery_min_apply_delay = '1d'
 max_standby_archive_delay = -1
 wal_receiver_status_interval = 1
+archive_replay_feedback_interval = 1
 ));
 $standby->start;
 $standby->wait_for_event('startup', 'RecoveryApplyDelay');
@@ -103,12 +105,16 @@ $standby->poll_query_until('postgres',
 	'SELECT count(*) = 0 FROM pg_stat_wal_receiver')
   or die 'standby did not lose the stream';
 my $received = $standby->lsn('receive');
+my $slot_floor = $primary->slot('feedback')->{restart_lsn};
 
 # Sync the logical slot after the disconnect, then hold archive replay at the
 # next commit while checking feedback and reloads.
 $standby->append_conf(
 	'postgresql.conf', qq(
 hot_standby_feedback = on
+archive_replay_feedback_interval = 0
+wal_receiver_status_interval = 0
+wal_receiver_timeout = 0
 recovery_min_apply_delay = '1d'
 ));
 $standby->reload;
@@ -120,19 +126,26 @@ archive_segment();
 $standby->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
 $standby->wait_for_event('startup', 'RecoveryApplyDelay');
 my $delayed_lsn = $standby->lsn('replay');
+is($primary->slot('feedback')->{active},
+	'f', 'archive replay without feedback leaves the slot free');
+$standby->append_conf('postgresql.conf',
+	'archive_replay_feedback_interval = 1');
+$standby->reload;
 # A new sender inherits the slot's position, but not its reply time.
 my $feedback_slot = q{FROM pg_replication_slots s
   JOIN pg_stat_replication r ON r.pid = s.active_pid
   WHERE s.slot_name = 'feedback' AND r.state = 'feedback' AND r.reply_time IS NOT NULL};
 my $feedback_at_delayed_lsn =
-  "SELECT restart_lsn = '$delayed_lsn' $feedback_slot";
+  "SELECT restart_lsn = GREATEST('$slot_floor'::pg_lsn, '$delayed_lsn'::pg_lsn) $feedback_slot";
 $primary->poll_query_until('postgres', $feedback_at_delayed_lsn)
   or die 'standby did not report archive replay';
 
-for my $setting (qw(primary_conninfo primary_slot_name))
+for my $setting (
+	qw(primary_conninfo primary_slot_name archive_replay_feedback_interval))
 {
 	my $value = $standby->safe_psql('postgres', "SHOW $setting");
-	$standby->append_conf('postgresql.conf', "$setting = ''");
+	my $disabled = $setting eq 'archive_replay_feedback_interval' ? '0' : '';
+	$standby->append_conf('postgresql.conf', "$setting = '$disabled'");
 	$standby->reload;
 	$primary->poll_query_until('postgres',
 		"SELECT NOT active FROM pg_replication_slots WHERE slot_name = 'feedback'"
@@ -143,6 +156,14 @@ for my $setting (qw(primary_conninfo primary_slot_name))
 		"feedback reconnected after restoring $setting");
 }
 my $feedback_pid = $primary->slot('feedback')->{active_pid};
+my $reply_time =
+  $primary->safe_psql('postgres', "SELECT reply_time $feedback_slot");
+ok( $primary->poll_query_until(
+		'postgres',
+		"SELECT reply_time > '$reply_time' $feedback_slot AND r.pid = $feedback_pid"
+	),
+	'archive feedback reports periodically with all streaming timers disabled'
+);
 
 # Once the apply delay is lifted, let startup pass the restore point but
 # block it on the next lock record. Otherwise it could run out of archive
@@ -192,6 +213,8 @@ $primary->safe_psql('postgres', 'VACUUM pg_class');
 archive_segment();
 
 # This insert is in the next, unarchived segment.
+$standby->append_conf('postgresql.conf', 'wal_receiver_status_interval = 1');
+$standby->reload;
 $primary->safe_psql('postgres', 'INSERT INTO t VALUES (4)');
 $blocker->quit;
 $primary->wait_for_catchup('standby', 'replay');

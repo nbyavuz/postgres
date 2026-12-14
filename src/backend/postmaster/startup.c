@@ -26,6 +26,7 @@
 #include "miscadmin.h"
 #include "postmaster/auxprocess.h"
 #include "postmaster/startup.h"
+#include "replication/walreceiver.h"
 #include "storage/ipc.h"
 #include "storage/pmsignal.h"
 #include "storage/procsignal.h"
@@ -127,6 +128,7 @@ StartupRereadConfig(void)
 	char	   *conninfo = pstrdup(PrimaryConnInfo);
 	char	   *slotname = pstrdup(PrimarySlotName);
 	bool		tempSlot = wal_receiver_create_temp_slot;
+	bool		feedbackEnabled = archive_replay_feedback_interval > 0;
 	bool		conninfoChanged;
 	bool		slotnameChanged;
 	bool		tempSlotChanged = false;
@@ -146,7 +148,9 @@ StartupRereadConfig(void)
 	pfree(slotname);
 
 	if (conninfoChanged || slotnameChanged || tempSlotChanged)
-		StartupRequestWalReceiverRestart();
+		StartupRequestWalReceiverRestart(true);
+	else if (feedbackEnabled != (archive_replay_feedback_interval > 0))
+		StartupRequestWalReceiverRestart(false);
 }
 
 /* Process various signals that might be sent to the startup process */

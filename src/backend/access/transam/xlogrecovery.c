@@ -3618,6 +3618,7 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 {
 	static TimestampTz last_fail_time = 0;
 	static bool requestedStream = false;
+	static bool feedbackBeforeStream = false;
 	TimestampTz now;
 	bool		streaming_reply_sent = false;
 
@@ -3706,6 +3707,8 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 					 * walreceiver if necessary.
 					 */
 					currentSource = XLOG_FROM_STREAM;
+					feedbackBeforeStream = lastWalRcvFeedbackRequest != 0 &&
+						WalRcvGetState() == WALRCV_FEEDBACK;
 					feedbackCheckAfter = PG_UINT64_MAX;
 					lastWalRcvFeedbackRequest = 0;
 					startWalReceiver = true;
@@ -3779,6 +3782,12 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 					{
 						if (rescanLatestTimeLine(replayTLI, replayLSN))
 						{
+							/*
+							 * Resume an existing episode after probing the
+							 * old timeline.
+							 */
+							if (feedbackBeforeStream)
+								feedbackCheckAfter = InvalidXLogRecPtr;
 							currentSource = XLOG_FROM_ARCHIVE;
 							break;
 						}
@@ -4004,6 +4013,12 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 					}
 					if (havedata)
 					{
+						/*
+						 * The stream actually supplied WAL, ending archive
+						 * feedback.
+						 */
+						feedbackBeforeStream = false;
+
 						/*
 						 * Great, streamed far enough.  Open the file if it's
 						 * not open already.  Also read the timeline history
@@ -4484,7 +4499,8 @@ MaybeStartWalReceiverFeedback(void)
 	TimestampTz now;
 
 	Assert(StandbyMode && InRedo);
-	if (LocalPromoteIsTriggered || IsPromoteSignaled() ||
+	if (archive_replay_feedback_interval == 0 ||
+		LocalPromoteIsTriggered || IsPromoteSignaled() ||
 		PrimaryConnInfo[0] == '\0' || PrimarySlotName[0] == '\0')
 		return;
 
@@ -4516,19 +4532,23 @@ RestartWalReceiverFeedback(void)
 }
 
 /*
- * A connection setting has changed.  During archive or local replay, startup
- * can reconsider feedback immediately.  When streaming, leave the restart to
- * the WAL retrieval loop.
+ * A connection setting changed, or archive feedback was enabled or disabled.
+ * During archive or local replay, startup can reconsider feedback immediately.
+ * When streaming, leave connection changes to the WAL retrieval loop.
  */
 void
-StartupRequestWalReceiverRestart(void)
+StartupRequestWalReceiverRestart(bool connectionChanged)
 {
 	if (!StandbyMode)
 		return;
 
 	if (currentSource != XLOG_FROM_STREAM)
-		RestartWalReceiverFeedback();
-	else if (WalRcvRunning())
+	{
+		/* An interval change alone must not replace a waiting WAL stream. */
+		if (connectionChanged || feedbackCheckAfter != PG_UINT64_MAX)
+			RestartWalReceiverFeedback();
+	}
+	else if (connectionChanged && WalRcvRunning())
 	{
 		ereport(LOG,
 				(errmsg("WAL receiver process shutdown requested")));

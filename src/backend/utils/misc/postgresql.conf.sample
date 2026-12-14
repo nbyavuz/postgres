@@ -398,6 +398,7 @@
                                         # is not set
 #wal_receiver_status_interval = 10s     # send replies at least this often
                                         # 0 disables
+#archive_replay_feedback_interval = 0   # report archive replay; 0 disables
 #hot_standby_feedback = off             # send info from standby to prevent
                                         # query conflicts
 #wal_receiver_timeout = 60s             # time that receiver waits for
