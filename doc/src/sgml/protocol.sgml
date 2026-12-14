@@ -3052,7 +3052,9 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
        status update with hot standby feedback sampled after the replay
        position.  The server ignores the position unless the slot protects
        the reported catalog horizon through its <structfield>xmin</structfield>
-       or <structfield>catalog_xmin</structfield>.
+       or <structfield>catalog_xmin</structfield>.  If either requested horizon
+       would move a valid slot horizon backwards, the server leaves both
+       unchanged and ignores the position.
       </para>
       <para>
        To end the session, send CopyDone.  The server replies with CopyDone

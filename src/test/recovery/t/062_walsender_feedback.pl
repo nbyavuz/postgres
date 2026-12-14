@@ -105,10 +105,12 @@ $primary->poll_query_until('postgres', $writer_wait, 'SyncRep')
 my $report_time = pack('NN', 0, 1);
 my $row1_lsn = $primary->lsn('flush');
 my $catalog_xmin;
+my $xmin;
 
 is(restart_lsn_after_report($primary, $row0_lsn),
 	$initial_lsn, 'ignored replay for a synchronized slot without a horizon');
 $catalog_xmin = $primary->slot('decode_slot')->{catalog_xmin};
+$xmin = $catalog_xmin - 1;
 
 is(restart_lsn_after_report($primary, 'FFFFFFFF/FFFFFFFF'),
 	$initial_lsn, 'ignored replay ahead of the primary');
@@ -119,12 +121,15 @@ is(restart_lsn_after_report($primary, $row1_lsn, $row1_lsn, $row0_lsn),
 is(restart_lsn_after_report($primary, $initial_lsn),
 	$row0_lsn, 'stale report did not rewind the slot');
 
-# The physical slot won't move its catalog_xmin backwards. An earlier
-# valid feedback message must not let this unprotected report through.
+# Move the older request from xmin to catalog_xmin. The physical slot
+# won't move its catalog_xmin backwards, so it must keep its old xmin.
+$xmin = $catalog_xmin;
 $catalog_xmin--;
 is(restart_lsn_after_report($primary, $row1_lsn),
 	$row0_lsn,
 	'ignored replay when the slot could not protect the requested horizon');
+is($primary->slot('feedback_slot')->{xmin},
+	$catalog_xmin, 'rejecting the horizon pair kept the old xmin');
 $catalog_xmin++;
 
 my $wal_end = report_progress($row1_lsn);
@@ -254,7 +259,7 @@ sub report_progress
 	# This fresh cluster is in epoch zero. Report the logical slot's horizon
 	# before asking the sender to release decoding through this position.
 	send_message('d',
-		'h' . $report_time . pack('NNNN', 0, 0, $catalog_xmin, 0))
+		'h' . $report_time . pack('NNNN', $xmin, 0, $catalog_xmin, 0))
 	  if defined $catalog_xmin;
 	send_message('d', 'r' . $positions . $report_time . pack('C', 1));
 

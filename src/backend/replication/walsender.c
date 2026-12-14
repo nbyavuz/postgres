@@ -2849,6 +2849,19 @@ PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin, TransactionId feedbac
 	bool		changed = false;
 	ReplicationSlot *slot = MyReplicationSlot;
 
+	/*
+	 * In feedback mode the two horizons must protect the next replay report
+	 * together. If we can't honor one of them, don't release the other: it
+	 * might be all that still protects the standby's catalog rows. We own the
+	 * slot, so its xmins won't change under us.
+	 */
+	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK &&
+		((TransactionIdIsNormal(feedbackXmin) &&
+		  TransactionIdPrecedes(feedbackXmin, slot->data.xmin)) ||
+		 (TransactionIdIsNormal(feedbackCatalogXmin) &&
+		  TransactionIdPrecedes(feedbackCatalogXmin, slot->data.catalog_xmin))))
+		return;
+
 	SpinLockAcquire(&slot->mutex);
 	MyProc->xmin = InvalidTransactionId;
 
@@ -2883,17 +2896,10 @@ PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin, TransactionId feedbac
 
 	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
 	{
-		TransactionId needed = TransactionIdOlder(feedbackXmin, feedbackCatalogXmin);
 		TransactionId retained = TransactionIdOlder(slot->data.xmin, slot->data.catalog_xmin);
 
-		/*
-		 * Either xmin protects catalog rows. Check what the slot actually
-		 * retained, since the updates above won't move a valid xmin
-		 * backwards.
-		 */
-		feedbackHorizonReady = TransactionIdIsNormal(needed) &&
-			TransactionIdIsNormal(retained) &&
-			TransactionIdPrecedesOrEquals(retained, needed);
+		/* Either xmin protects catalog rows. */
+		feedbackHorizonReady = TransactionIdIsNormal(retained);
 
 		/*
 		 * Save newly acquired protection before a decoder can release its own
