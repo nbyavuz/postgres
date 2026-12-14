@@ -297,6 +297,7 @@ static void UploadManifest(void);
 static bool HandleUploadManifestPacket(StringInfo buf, off_t *offset,
 									   IncrementalBackupInfo *ib);
 static void ReadReplicationSlot(ReadReplicationSlotCmd *cmd);
+static void ReportReplay(ReportReplayCmd *cmd);
 static void CreateReplicationSlot(CreateReplicationSlotCmd *cmd);
 static void DropReplicationSlot(DropReplicationSlotCmd *cmd);
 static void StartReplication(StartReplicationCmd *cmd);
@@ -2328,6 +2329,14 @@ exec_replication_command(const char *cmd_string)
 			EndReplicationCommand(cmdtag);
 			break;
 
+		case T_ReportReplayCmd:
+			cmdtag = "REPORT_REPLAY";
+			set_ps_display(cmdtag);
+			PreventInTransactionBlock(true, cmdtag);
+			ReportReplay((ReportReplayCmd *) cmd_node);
+			EndReplicationCommand(cmdtag);
+			break;
+
 		case T_VariableShowStmt:
 			{
 				DestReceiver *dest = CreateDestReceiver(DestRemoteSimple);
@@ -2745,6 +2754,154 @@ TransactionIdInRecentPast(TransactionId xid, uint32 epoch)
 		return false;			/* epoch OK, but it's wrapped around */
 
 	return true;
+}
+
+/* A horizon is 0:0 (not needed), or a normal XID in the recent past. */
+static bool
+ValidReportHorizon(FullTransactionId horizon, FullTransactionId nextXid)
+{
+	return FullTransactionIdEquals(horizon, InvalidFullTransactionId) ||
+		(TransactionIdIsNormal(XidFromFullTransactionId(horizon)) &&
+		 FullTransactionIdPrecedesOrEquals(horizon, nextXid) &&
+		 U64FromFullTransactionId(nextXid) - U64FromFullTransactionId(horizon) <= PG_INT32_MAX);
+}
+
+/* Check the record end against our history, then check any supplied horizons. */
+static bool
+ReplayReportIsValid(const ReportReplayCmd *cmd)
+{
+	TimeLineID	tli = cmd->timeline;
+	XLogRecPtr	replay = cmd->replay;
+	TimeLineID	currentTLI;
+	XLogRecPtr	localEnd;
+	List	   *history;
+
+	localEnd = RecoveryInProgress() ?
+		GetXLogReplayRecPtr(&currentTLI) : GetFlushRecPtr(&currentTLI);
+	history = readTimeLineHistory(currentTLI);
+
+	foreach_ptr(TimeLineHistoryEntry, entry, history)
+	{
+		if (entry->tli == tli)
+		{
+			bool		in_range;
+			FullTransactionId nextXid;
+
+			/*
+			 * Only timeline 1 is known to have no parent without a history
+			 * file.
+			 */
+			if (tli != 1 && !XLogRecPtrIsValid(entry->begin))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("could not determine the start of timeline %u from timeline history", tli)));
+
+			/*
+			 * replay - 1 is the last byte of the record, so the fork is
+			 * inclusive.
+			 */
+			in_range = replay > entry->begin && replay <= localEnd &&
+				(!XLogRecPtrIsValid(entry->end) || replay <= entry->end);
+			list_free_deep(history);
+			if (!in_range || !cmd->has_horizons)
+				return in_range;
+
+			nextXid = ReadNextFullTransactionId();
+			return ValidReportHorizon(cmd->xmin, nextXid) &&
+				ValidReportHorizon(cmd->catalog_xmin, nextXid);
+		}
+	}
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("requested timeline %u is not in this server's history", tli)));
+}
+
+/* Check both horizons before changing either or advancing the slot. */
+static bool
+ApplyReplayReport(ReportReplayCmd *cmd)
+{
+	ReplicationSlot *slot = MyReplicationSlot;
+	TransactionId xmin = XidFromFullTransactionId(cmd->xmin);
+	TransactionId catalog_xmin = XidFromFullTransactionId(cmd->catalog_xmin);
+	bool		synchronized = SlotExistsInSyncStandbySlots(cmd->slotname);
+
+	CheckPhysicalSlot();
+	if (!XLogRecPtrIsValid(slot->data.restart_lsn))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("replication slot \"%s\" cannot be advanced", cmd->slotname),
+				 errdetail("This slot has never previously reserved WAL.")));
+	if (slot->data.persistency != RS_PERSISTENT)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot report replay for a temporary replication slot")));
+
+	if (cmd->replay < slot->data.restart_lsn)
+		return false;
+	if (synchronized && !TransactionIdIsNormal(xmin) &&
+		!TransactionIdIsNormal(catalog_xmin))
+		return false;
+
+	if (cmd->has_horizons &&
+		(xmin != slot->data.xmin || catalog_xmin != slot->data.catalog_xmin))
+	{
+		/* Don't relinquish one horizon if the other can't be honored. */
+		if ((TransactionIdIsNormal(xmin) && TransactionIdIsNormal(slot->data.xmin) &&
+			 TransactionIdPrecedes(xmin, slot->data.xmin)) ||
+			(TransactionIdIsNormal(catalog_xmin) && TransactionIdIsNormal(slot->data.catalog_xmin) &&
+			 TransactionIdPrecedes(catalog_xmin, slot->data.catalog_xmin)))
+			return false;
+		PhysicalReplicationSlotNewXmin(xmin, catalog_xmin);
+	}
+
+	/*
+	 * The previous owner could be a different sender. We can't use a
+	 * connection-local cache to infer what protection is already on disk.
+	 * Persist it before a logical decoder can release its own horizon.
+	 */
+	if (synchronized)
+		ReplicationSlotSave();
+	if (cmd->replay > slot->data.restart_lsn)
+		PhysicalConfirmReceivedLocation(cmd->replay);
+	return true;
+}
+
+static void
+ReportReplay(ReportReplayCmd *cmd)
+{
+	const char *status = "ignored";
+	TupleDesc	tupdesc;
+	TupOutputState *tstate;
+	Datum		value;
+	bool		isnull = false;
+
+	if (MyDatabaseId != InvalidOid)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("REPORT_REPLAY requires a physical replication connection")));
+
+	/* A bad timeline must not reset an inactive slot's idle clock. */
+	if (ReplayReportIsValid(cmd))
+	{
+		if (ReplicationSlotAcquireIfInactive(cmd->slotname))
+		{
+			if (ApplyReplayReport(cmd))
+				status = "ok";
+			ReplicationSlotRelease();
+		}
+		else
+			status = "busy";
+	}
+
+	/* No output, including the result row, until the slot is released. */
+	tupdesc = CreateTemplateTupleDesc(1);
+	TupleDescInitBuiltinEntry(tupdesc, 1, "status", TEXTOID, -1, 0);
+	TupleDescFinalize(tupdesc);
+	tstate = begin_tup_output_tupdesc(CreateDestReceiver(DestRemoteSimple),
+									  tupdesc, &TTSOpsVirtual);
+	value = CStringGetTextDatum(status);
+	do_tup_output(tstate, &value, &isnull);
+	end_tup_output(tstate);
 }
 
 /*

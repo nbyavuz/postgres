@@ -341,6 +341,7 @@ extern void ReplicationSlotAlter(const char *name, const bool *failover,
 
 extern void ReplicationSlotAcquire(const char *name, bool nowait,
 								   bool error_if_invalid);
+extern bool ReplicationSlotAcquireIfInactive(const char *name);
 extern void ReplicationSlotRelease(void);
 extern void ReplicationSlotCleanup(bool synced_only);
 extern void ReplicationSlotSave(void);

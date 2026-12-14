@@ -64,6 +64,7 @@
 %token K_READ_REPLICATION_SLOT
 %token K_SHOW
 %token K_START_REPLICATION
+%token K_REPORT_REPLAY
 %token K_CREATE_REPLICATION_SLOT
 %token K_DROP_REPLICATION_SLOT
 %token K_ALTER_REPLICATION_SLOT
@@ -86,9 +87,10 @@
 				create_replication_slot drop_replication_slot
 				alter_replication_slot identify_system read_replication_slot
 				timeline_history show upload_manifest
+%type <node>	report_replay report_replay_position
 %type <list>	generic_option_list
 %type <defelt>	generic_option
-%type <uintval>	opt_timeline
+%type <uintval>	opt_timeline timeline
 %type <list>	plugin_options plugin_opt_list
 %type <defelt>	plugin_opt_elem
 %type <node>	plugin_opt_arg
@@ -116,6 +118,7 @@ command:
 			| base_backup
 			| start_replication
 			| start_logical_replication
+			| report_replay
 			| create_replication_slot
 			| drop_replication_slot
 			| alter_replication_slot
@@ -295,6 +298,29 @@ start_replication:
 				}
 			;
 
+report_replay_position:
+			K_REPORT_REPLAY K_SLOT IDENT timeline RECPTR
+				{
+					ReportReplayCmd *cmd = makeNode(ReportReplayCmd);
+					cmd->slotname = $3;
+					cmd->timeline = $4;
+					cmd->replay = $5;
+					$$ = (Node *) cmd;
+				}
+			;
+
+report_replay:
+			report_replay_position
+			| report_replay_position '(' UCONST ':' UCONST ',' UCONST ':' UCONST ')'
+				{
+					ReportReplayCmd *cmd = (ReportReplayCmd *) $1;
+					cmd->has_horizons = true;
+					cmd->xmin = FullTransactionIdFromEpochAndXid($3, $5);
+					cmd->catalog_xmin = FullTransactionIdFromEpochAndXid($7, $9);
+					$$ = (Node *) cmd;
+				}
+			;
+
 /* START_REPLICATION SLOT slot LOGICAL %X/%08X options */
 start_logical_replication:
 			K_START_REPLICATION K_SLOT IDENT K_LOGICAL RECPTR plugin_options
@@ -355,6 +381,11 @@ opt_slot:
 			;
 
 opt_timeline:
+				timeline				{ $$ = $1; }
+				| /* EMPTY */			{ $$ = 0; }
+			;
+
+timeline:
 			K_TIMELINE UCONST
 				{
 					if ($2 <= 0)
@@ -363,7 +394,6 @@ opt_timeline:
 								 errmsg("invalid timeline %u", $2)));
 					$$ = $2;
 				}
-				| /* EMPTY */			{ $$ = 0; }
 			;
 
 
@@ -427,6 +457,7 @@ ident_or_keyword:
 			| K_IDENTIFY_SYSTEM				{ $$ = "identify_system"; }
 			| K_SHOW						{ $$ = "show"; }
 			| K_START_REPLICATION			{ $$ = "start_replication"; }
+			| K_REPORT_REPLAY				{ $$ = "report_replay"; }
 			| K_CREATE_REPLICATION_SLOT	{ $$ = "create_replication_slot"; }
 			| K_DROP_REPLICATION_SLOT		{ $$ = "drop_replication_slot"; }
 			| K_ALTER_REPLICATION_SLOT		{ $$ = "alter_replication_slot"; }

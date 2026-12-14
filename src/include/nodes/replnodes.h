@@ -14,6 +14,7 @@
 #ifndef REPLNODES_H
 #define REPLNODES_H
 
+#include "access/transam.h"
 #include "access/xlogdefs.h"
 #include "nodes/pg_list.h"
 
@@ -97,6 +98,18 @@ typedef struct StartReplicationCmd
 	XLogRecPtr	startpoint;
 	List	   *options;
 } StartReplicationCmd;
+
+/* REPORT_REPLAY command */
+typedef struct ReportReplayCmd
+{
+	NodeTag		type;
+	char	   *slotname;
+	TimeLineID	timeline;
+	XLogRecPtr	replay;
+	bool		has_horizons;
+	FullTransactionId xmin;
+	FullTransactionId catalog_xmin;
+} ReportReplayCmd;
 
 
 /* ----------------------

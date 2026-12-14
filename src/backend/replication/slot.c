@@ -188,7 +188,7 @@ static XLogRecPtr ss_oldest_flush_lsn = InvalidXLogRecPtr;
 static void ReplicationSlotShmemExit(int code, Datum arg);
 static bool IsSlotForConflictCheck(const char *name);
 static void ReplicationSlotDropPtr(ReplicationSlot *slot);
-static void ReplicationSlotAcquireInternal(const char *name, LockWaitPolicy waitpolicy,
+static bool ReplicationSlotAcquireInternal(const char *name, LockWaitPolicy waitpolicy,
 										   bool error_if_invalid);
 
 /* internal persistency functions */
@@ -633,11 +633,18 @@ ReplicationSlotName(int index, Name name)
 void
 ReplicationSlotAcquire(const char *name, bool nowait, bool error_if_invalid)
 {
-	ReplicationSlotAcquireInternal(name, nowait ? LockWaitError : LockWaitBlock,
-								   error_if_invalid);
+	(void) ReplicationSlotAcquireInternal(name, nowait ? LockWaitError : LockWaitBlock,
+										  error_if_invalid);
 }
 
-static void
+/* Like a nonwaiting acquisition, but an active slot is an expected result. */
+bool
+ReplicationSlotAcquireIfInactive(const char *name)
+{
+	return ReplicationSlotAcquireInternal(name, LockWaitSkip, true);
+}
+
+static bool
 ReplicationSlotAcquireInternal(const char *name, LockWaitPolicy waitpolicy,
 							   bool error_if_invalid)
 {
@@ -698,6 +705,12 @@ retry:
 		if (s->active_proc == INVALID_PROC_NUMBER)
 			s->active_proc = MyProcNumber;
 		active_proc = s->active_proc;
+		if (waitpolicy == LockWaitSkip && active_proc != MyProcNumber)
+		{
+			SpinLockRelease(&s->mutex);
+			LWLockRelease(ReplicationSlotControlLock);
+			return false;
+		}
 		ReplicationSlotSetInactiveSince(s, 0, false);
 		SpinLockRelease(&s->mutex);
 	}
@@ -770,6 +783,7 @@ retry:
 				: errmsg("acquired physical replication slot \"%s\"",
 						 NameStr(s->data.name)));
 	}
+	return true;
 }
 
 /*

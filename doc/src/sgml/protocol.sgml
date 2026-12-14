@@ -2196,8 +2196,9 @@ SELCT 1/0;<!-- this typo is intentional -->
    <literal>replication</literal> parameter instructs the backend to go into
    logical replication walsender mode, connecting to the database specified in
    the <literal>dbname</literal> parameter.  In logical replication walsender
-   mode, the replication commands shown below as well as normal SQL commands can
-   be issued.
+   mode, the replication commands shown below (except
+   <command>REPORT_REPLAY</command>) as well as normal SQL commands can be
+   issued.
   </para>
 
   <para>
@@ -3010,6 +3011,49 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
        </varlistentry>
 
       </variablelist>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry id="protocol-replication-report-replay">
+     <term><literal>REPORT_REPLAY SLOT</literal> <replaceable>slot_name</replaceable>
+      <literal>TIMELINE</literal> <replaceable>tli</replaceable> <replaceable>replay_lsn</replaceable>
+      [ <literal>(</literal><replaceable>epoch:xmin</replaceable>, <replaceable>epoch:catalog_xmin</replaceable><literal>)</literal> ]
+      <indexterm><primary>REPORT_REPLAY</primary></indexterm>
+     </term>
+     <listitem>
+      <para>
+       Reports the durable end of the last record replayed by a standby on a
+       physical replication connection (<literal>replication=true</literal>).
+       The command sends no WAL and cannot acknowledge synchronous commits.
+       The named slot must be a persistent physical slot that has reserved WAL.
+       It is acquired without waiting and released before the result is sent;
+       the client may issue its next report on the same connection.  Use a
+       dedicated slot for each standby: one slot cannot track the needs of
+       multiple independent standbys.
+      </para>
+      <para>
+       The optional pair gives the standby's data and catalog horizons, each
+       as a decimal epoch and transaction ID. Sample them after sampling
+       replay and its timeline. Omission leaves existing horizons unchanged;
+       <literal>0:0</literal> in a supplied pair withdraws that horizon.
+       For a slot in <xref linkend="guc-synchronized-standby-slots"/>, at least
+       one horizon must protect catalog tuples before the report can release
+       logical decoding. A report that fails this requirement leaves the old
+       horizons in place. Slot release preserves accepted progress and horizons.
+      </para>
+      <para>
+       Returns one row with a text column <literal>status</literal>:
+       <literal>ok</literal> if the report was applied, <literal>busy</literal>
+       if another process owns the slot, or <literal>ignored</literal> if the
+       report cannot be applied. Neither of the latter results changes the
+       slot's position or horizons. An LSN cannot move backwards, exceed local
+       flush (local replay on a cascading sender), or lie outside the requested
+       timeline in the server's history. A nonzero horizon must be a normal
+       transaction ID within half the transaction ID space of the server's
+       next transaction ID, must not be in the future, and cannot move an
+       existing horizon backwards.
+       An unknown timeline or an unusable slot is an error.
+      </para>
      </listitem>
     </varlistentry>
 

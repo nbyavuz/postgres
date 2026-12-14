@@ -2664,6 +2664,7 @@ ReplicationSlotPersistentData
 ReplicationState
 ReplicationStateCtl
 ReplicationStateOnDisk
+ReportReplayCmd
 ResTarget
 ReservoirState
 ReservoirStateData
