@@ -885,13 +885,20 @@ SendCopyBothResponse(void)
 
 /* Acquire a slot for either physical streaming or feedback. */
 static void
-AcquirePhysicalSlot(const char *slotname)
+AcquirePhysicalSlot(const char *slotname, bool require_reserved)
 {
 	ReplicationSlotAcquire(slotname, true, true);
 	if (SlotIsLogical(MyReplicationSlot))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot use a logical replication slot for physical replication")));
+
+	/* Don't advance an unreserved slot: older WAL may already be gone. */
+	if (require_reserved && !XLogRecPtrIsValid(MyReplicationSlot->data.restart_lsn))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("replication slot \"%s\" cannot be advanced", slotname),
+				 errdetail("This slot has never previously reserved WAL.")));
 }
 
 /* Find the part of our history for which this client may report progress. */
@@ -946,19 +953,7 @@ StartFeedback(StartFeedbackCmd *cmd)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("START_FEEDBACK requires a physical replication connection")));
 
-	AcquirePhysicalSlot(cmd->slotname);
-
-	/*
-	 * Feedback can advance an existing restart_lsn, but must not set the
-	 * initial one.  WAL following the standby's reported replay position may
-	 * already have been recycled if the slot never reserved it.
-	 */
-	if (!XLogRecPtrIsValid(MyReplicationSlot->data.restart_lsn))
-		ereport(ERROR,
-				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("replication slot \"%s\" cannot be advanced", cmd->slotname),
-				 errdetail("This slot has never previously reserved WAL.")));
-
+	/* A bad timeline must not reset an unused slot's inactivity timer. */
 	if (RecoveryInProgress())
 		(void) GetXLogReplayRecPtr(&currentTLI);
 	else
@@ -966,6 +961,8 @@ StartFeedback(StartFeedbackCmd *cmd)
 	SetFeedbackTimeLine(cmd->timeline, currentTLI);
 	feedbackSlotXmin = InvalidTransactionId;
 	feedbackHorizonReady = false;
+
+	AcquirePhysicalSlot(cmd->slotname, true);
 
 	/*
 	 * Don't carry over statistics from a previous stream on this connection.
@@ -1035,7 +1032,7 @@ StartReplication(StartReplicationCmd *cmd)
 		 * rely on the caller requesting the starting point to use.  If the
 		 * WAL segment doesn't exist, we'll fail later.
 		 */
-		AcquirePhysicalSlot(cmd->slotname);
+		AcquirePhysicalSlot(cmd->slotname, false);
 	}
 
 	/*

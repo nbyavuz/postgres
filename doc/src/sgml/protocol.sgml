@@ -1458,7 +1458,9 @@ SELCT 1/0;<!-- this typo is intentional -->
     There is another Copy-related mode called copy-both, which allows
     high-speed bulk data transfer to <emphasis>and</emphasis> from the server.
     Copy-both mode is initiated when a backend in walsender mode
-    executes a <command>START_REPLICATION</command> statement.  The
+    executes <command>START_REPLICATION</command> or
+    <link linkend="protocol-replication-start-feedback"><command>START_FEEDBACK</command></link>.
+    The
     backend sends a CopyBothResponse message to the frontend.  Both
     the backend and the frontend may then send CopyData messages
     until either end sends a CopyDone message. After the client
@@ -2196,8 +2198,8 @@ SELCT 1/0;<!-- this typo is intentional -->
    <literal>replication</literal> parameter instructs the backend to go into
    logical replication walsender mode, connecting to the database specified in
    the <literal>dbname</literal> parameter.  In logical replication walsender
-   mode, the replication commands shown below as well as normal SQL commands can
-   be issued.
+    mode, the replication commands shown below (except
+    <command>START_FEEDBACK</command>) as well as normal SQL commands can be issued.
   </para>
 
   <para>
@@ -3019,7 +3021,8 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
      </term>
      <listitem>
       <para>
-       Starts a feedback-only session on a physical replication connection.
+       Starts a feedback-only session on a physical replication connection
+       (<literal>replication=true</literal>).
        The server enters bidirectional COPY mode but sends no WAL data.
        The client can send <link linkend="protocol-replication-standby-status-update">standby
        status updates</link> and <link linkend="protocol-replication-hot-standby-feedback-message">hot

@@ -50,9 +50,20 @@ $primary->safe_psql(
 
 # Feedback requires both a slot and a timeline.  This primary is on timeline
 # 1 and has never been promoted, so timeline 2 is not in its history.
+my $idle_time_query = q{SELECT inactive_since FROM pg_replication_slots
+  WHERE slot_name = 'feedback_slot'};
+my $inactive_since = $primary->safe_psql('postgres', $idle_time_query);
 for my $case (
 	[ 'START_FEEDBACK', qr/syntax error/ ],
 	[ 'START_FEEDBACK SLOT feedback_slot', qr/syntax error/ ],
+	[
+		'START_FEEDBACK SLOT feedback_slot TIMELINE 4294967297',
+		qr/out of range/
+	],
+	[
+		'START_REPLICATION PHYSICAL 0/0 TIMELINE 4294967297',
+		qr/out of range/
+	],
 	[
 		'START_FEEDBACK SLOT unreserved TIMELINE 1',
 		qr/has never previously reserved WAL/
@@ -71,6 +82,8 @@ for my $case (
 	  $primary->psql('postgres', $command, replication => 'true');
 	like($stderr, $expected, "rejected $command");
 }
+is($primary->safe_psql('postgres', $idle_time_query),
+	$inactive_since, 'rejecting a timeline did not reset the idle clock');
 
 # Pause replay so the standby can receive both inserts without applying them.
 $primary->backup('base');
