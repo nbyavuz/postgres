@@ -3048,7 +3048,11 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
        flush, and write positions must be in ascending order or equal.
        Advancing the slot also allows logical decoding waiting on
        <xref linkend="guc-synchronized-standby-slots"/> to proceed up to the
-       confirmed position.
+       confirmed position.  For a slot listed in that setting, precede each
+       status update with hot standby feedback sampled after the replay
+       position.  The server ignores the position unless the slot protects
+       the reported catalog horizon through its <structfield>xmin</structfield>
+       or <structfield>catalog_xmin</structfield>.
       </para>
       <para>
        To end the session, send CopyDone.  The server replies with CopyDone

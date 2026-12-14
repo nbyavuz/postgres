@@ -188,6 +188,10 @@ static XLogRecPtr sendTimeLineValidUpto = InvalidXLogRecPtr;
 static TimeLineHistoryEntry feedbackTimeLine;
 static TimeLineID feedbackHistoryTLI;
 
+/* Catalog protection established by hot standby feedback in this session. */
+static TransactionId feedbackSlotXmin;
+static bool feedbackHorizonReady;
+
 /*
  * How far have we sent WAL already? This is also advertised in
  * MyWalSnd->sentPtr.  (Actually, this is the next WAL location to send.)
@@ -960,6 +964,8 @@ StartFeedback(StartFeedbackCmd *cmd)
 	else
 		currentTLI = GetWALInsertionTimeLine();
 	SetFeedbackTimeLine(cmd->timeline, currentTLI);
+	feedbackSlotXmin = InvalidTransactionId;
+	feedbackHorizonReady = false;
 
 	/*
 	 * Don't carry over statistics from a previous stream on this connection.
@@ -2689,6 +2695,11 @@ ConfirmFeedbackReplay(XLogRecPtr replay)
 	if (replay <= MyReplicationSlot->data.restart_lsn)
 		return;
 
+	/* Don't release failover slot decoding ahead of the standby's horizon. */
+	if (!feedbackHorizonReady &&
+		SlotExistsInSyncStandbySlots(NameStr(MyReplicationSlot->data.name)))
+		return;
+
 	/* As in pg_replication_slot_advance(), use replay on a cascading sender. */
 	localEnd = RecoveryInProgress() ?
 		GetXLogReplayRecPtr(&currentTLI) : GetFlushRecPtr(&currentTLI);
@@ -2739,6 +2750,7 @@ ProcessStandbyReplyMessage(void)
 		pq_getmsgend(&reply_message);
 		if (applyPtr <= flushPtr && flushPtr <= writePtr)
 			ConfirmFeedbackReplay(applyPtr);
+		feedbackHorizonReady = false;
 
 		SpinLockAcquire(&MyWalSnd->mutex);
 		MyWalSnd->replyTime = replyTime;
@@ -2868,6 +2880,32 @@ PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin, TransactionId feedbac
 		ReplicationSlotMarkDirty();
 		ReplicationSlotsComputeRequiredXmin(false);
 	}
+
+	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
+	{
+		TransactionId needed = TransactionIdOlder(feedbackXmin, feedbackCatalogXmin);
+		TransactionId retained = TransactionIdOlder(slot->data.xmin, slot->data.catalog_xmin);
+
+		/*
+		 * Either xmin protects catalog rows. Check what the slot actually
+		 * retained, since the updates above won't move a valid xmin
+		 * backwards.
+		 */
+		feedbackHorizonReady = TransactionIdIsNormal(needed) &&
+			TransactionIdIsNormal(retained) &&
+			TransactionIdPrecedesOrEquals(retained, needed);
+
+		/*
+		 * Save newly acquired protection before a decoder can release its own
+		 * after the next status update. An older on-disk horizon is already
+		 * conservative if the primary crashes.
+		 */
+		if (TransactionIdIsNormal(retained) &&
+			(!TransactionIdIsValid(feedbackSlotXmin) ||
+			 TransactionIdPrecedes(retained, feedbackSlotXmin)))
+			ReplicationSlotSave();
+		feedbackSlotXmin = retained;
+	}
 }
 
 /*
@@ -2930,6 +2968,11 @@ ProcessStandbyHSFeedbackMessage(void)
 	feedbackEpoch = pq_getmsgint(&reply_message, 4);
 	feedbackCatalogXmin = pq_getmsgint(&reply_message, 4);
 	feedbackCatalogEpoch = pq_getmsgint(&reply_message, 4);
+	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
+	{
+		pq_getmsgend(&reply_message);
+		feedbackHorizonReady = false;
+	}
 
 	if (message_level_is_interesting(DEBUG2))
 	{
