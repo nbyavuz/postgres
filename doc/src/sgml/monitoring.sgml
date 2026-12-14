@@ -1516,7 +1516,13 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         <listitem>
          <para>
           <literal>feedback</literal>: This WAL sender is receiving standby
-          status updates without sending WAL.
+          status updates without sending WAL.  The sent, write, flush, and
+          replay positions and the lag columns are null in this state.
+          To see how far the slot has advanced, look up the row in
+          <link linkend="view-pg-replication-slots"><structname>pg_replication_slots</structname></link>
+          whose <structfield>active_pid</structfield> matches this sender's
+          <structfield>pid</structfield>.  Its <structfield>restart_lsn</structfield>
+          can already be ahead of the standby's latest replay report.
          </para>
         </listitem>
         <listitem>

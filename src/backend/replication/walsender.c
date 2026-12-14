@@ -966,9 +966,8 @@ StartFeedback(StartFeedbackCmd *cmd)
 
 	/*
 	 * Don't carry over statistics from a previous stream on this connection.
-	 * Publish the new state with invalid LSNs, -1 lags, and a zero reply
-	 * time, so pg_stat_replication shows NULL for each until there is
-	 * something to report.
+	 * The streaming positions and lags stay NULL throughout feedback.  Report
+	 * the reply time here; accepted replay advances the slot's restart_lsn.
 	 */
 	sentPtr = InvalidXLogRecPtr;
 	SpinLockAcquire(&walsnd->mutex);

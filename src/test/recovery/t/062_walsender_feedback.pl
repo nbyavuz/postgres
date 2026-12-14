@@ -169,7 +169,8 @@ is($primary->safe_psql('postgres', $writer_wait),
 is( $primary->safe_psql(
 		'postgres', qq[
 	SELECT state = 'feedback' AND sync_state = 'async'
-	       AND sent_lsn IS NULL AND reply_time IS NOT NULL
+	       AND sent_lsn IS NULL AND write_lsn IS NULL AND flush_lsn IS NULL
+	       AND replay_lsn IS NULL AND reply_time IS NOT NULL
 	FROM pg_stat_replication WHERE application_name = '$standby_name']),
 	't',
 	'primary shows an asynchronous feedback sender that has sent no WAL');
