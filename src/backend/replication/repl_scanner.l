@@ -41,6 +41,9 @@ fprintf_to_ereport(const char *fmt, const char *msg)
 
 struct replication_yy_extra_type
 {
+	/* True while identifying the command, before parsing its arguments. */
+	bool		command_start;
+
 	/* Pushed-back token (we only handle one) */
 	int			repl_pushed_back_token;
 
@@ -149,7 +152,17 @@ UPLOAD_MANIFEST		{ return K_UPLOAD_MANIFEST; }
 {space}+		{ /* do nothing */ }
 
 {digit}+		{
-					yylval->uintval = strtoul(yytext, NULL, 10);
+					unsigned long value;
+
+					errno = 0;
+					value = strtoul(yytext, NULL, 10);
+					/* The first token may belong to a SQL command. */
+					if (!yyextra->command_start &&
+						(errno == ERANGE || value != (uint32) value))
+						ereport(ERROR,
+								(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+								 errmsg("replication command argument \"%s\" is out of range", yytext)));
+					yylval->uintval = (uint32) value;
 					return UCONST;
 				}
 
@@ -301,7 +314,11 @@ bool
 replication_scanner_is_replication_command(yyscan_t yyscanner)
 {
 	YYSTYPE		dummy;
-	int			first_token = replication_yylex(&dummy, yyscanner);
+	int			first_token;
+
+	yyextra->command_start = true;
+	first_token = replication_yylex(&dummy, yyscanner);
+	yyextra->command_start = false;
 
 	switch (first_token)
 	{

@@ -336,6 +336,19 @@ is($ret, 0,
 	"SHOW with superuser-settable parameter, replication role and logical replication"
 );
 
+# The first value does not fit in uint32. The second also overflows a
+# 64-bit unsigned long. Neither should reach timeline lookup.
+for my $command ('START_REPLICATION PHYSICAL 0/0 TIMELINE 4294967298',
+	'TIMELINE_HISTORY 18446744073709551616')
+{
+	($ret, $stdout, $stderr) = $node_primary->psql('postgres', $command,
+		extra_params => [ '--dbname' => $connstr_rep ]);
+	like(
+		$stderr,
+		qr/replication command argument "\d+" is out of range/,
+		"reject overflow in $command");
+}
+
 note "testing READ_REPLICATION_SLOT command for replication connection";
 
 my $slotname = 'test_read_replication_slot_physical';
