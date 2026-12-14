@@ -36,6 +36,9 @@ extern PGDLLIMPORT bool hot_standby_feedback;
  */
 #define MAXCONNINFO		1024
 
+/* Maximum time to wait for an orderly end to a feedback connection. */
+#define WALRCV_FEEDBACK_END_TIMEOUT_MS	5000
+
 /* Can we allow the standby to accept replication connection from another standby? */
 #define AllowCascadeReplication() (EnableHotStandby && max_wal_senders > 0)
 
@@ -331,6 +334,9 @@ typedef bool (*walrcv_startstreaming_fn) (WalReceiverConn *conn,
 typedef bool (*walrcv_startfeedback_fn) (WalReceiverConn *conn,
 										 const char *slotname, TimeLineID tli);
 
+/* End feedback and wait for the primary to release the slot. */
+typedef void (*walrcv_endfeedback_fn) (WalReceiverConn *conn);
+
 /*
  * walrcv_endstreaming_fn
  *
@@ -431,6 +437,7 @@ typedef struct WalReceiverFunctionsType
 	walrcv_readtimelinehistoryfile_fn walrcv_readtimelinehistoryfile;
 	walrcv_startstreaming_fn walrcv_startstreaming;
 	walrcv_startfeedback_fn walrcv_startfeedback;
+	walrcv_endfeedback_fn walrcv_endfeedback;
 	walrcv_endstreaming_fn walrcv_endstreaming;
 	walrcv_receive_fn walrcv_receive;
 	walrcv_send_fn walrcv_send;
@@ -463,6 +470,8 @@ extern PGDLLIMPORT WalReceiverFunctionsType *WalReceiverFunctions;
 	WalReceiverFunctions->walrcv_startstreaming(conn, options)
 #define walrcv_startfeedback(conn, slotname, tli) \
 	WalReceiverFunctions->walrcv_startfeedback(conn, slotname, tli)
+#define walrcv_endfeedback(conn) \
+	WalReceiverFunctions->walrcv_endfeedback(conn)
 #define walrcv_endstreaming(conn, next_tli) \
 	WalReceiverFunctions->walrcv_endstreaming(conn, next_tli)
 #define walrcv_receive(conn, buffer, wait_fd) \

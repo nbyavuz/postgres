@@ -167,6 +167,8 @@ ShutdownWalRcv(void)
 {
 	WalRcvData *walrcv = WalRcv;
 	pid_t		walrcvpid = 0;
+	ProcNumber	wake_proc = INVALID_PROC_NUMBER;
+	TimestampTz deadline = 0;
 	bool		stopped = false;
 
 	/*
@@ -189,6 +191,8 @@ ShutdownWalRcv(void)
 		case WALRCV_FEEDBACK:
 		case WALRCV_WAITING:
 		case WALRCV_RESTARTING:
+			if (walrcv->feedbackOnly || walrcv->walRcvState == WALRCV_WAITING)
+				wake_proc = walrcv->procno;
 			walrcv->walRcvState = WALRCV_STOPPING;
 			pg_fallthrough;
 		case WALRCV_STOPPING:
@@ -204,7 +208,14 @@ ShutdownWalRcv(void)
 	/*
 	 * Signal walreceiver process if it was still running.
 	 */
-	if (walrcvpid != 0)
+	if (wake_proc != INVALID_PROC_NUMBER)
+	{
+		/* An idle receiver can exit; a feedback receiver must end COPY. */
+		SetLatch(&GetPGProcByNumber(wake_proc)->procLatch);
+		deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+											   WALRCV_FEEDBACK_END_TIMEOUT_MS);
+	}
+	else if (walrcvpid != 0)
 		kill(walrcvpid, SIGTERM);
 
 	/*
@@ -213,8 +224,29 @@ ShutdownWalRcv(void)
 	 */
 	ConditionVariablePrepareToSleep(&walrcv->walRcvStoppedCV);
 	while (WalRcvRunning())
+	{
+		if (deadline != 0)
+		{
+			long		remaining = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
+
+			if (remaining > 0)
+			{
+				ConditionVariableTimedSleep(&walrcv->walRcvStoppedCV, remaining,
+											WAIT_EVENT_WAL_RECEIVER_EXIT);
+				continue;
+			}
+
+			/* The peer may be unreachable, even during connection setup. */
+			SpinLockAcquire(&walrcv->mutex);
+			if (walrcv->pid == walrcvpid)
+				kill(walrcvpid, SIGTERM);
+			SpinLockRelease(&walrcv->mutex);
+			deadline = 0;
+			continue;
+		}
 		ConditionVariableSleep(&walrcv->walRcvStoppedCV,
 							   WAIT_EVENT_WAL_RECEIVER_EXIT);
+	}
 	ConditionVariableCancelSleep();
 }
 

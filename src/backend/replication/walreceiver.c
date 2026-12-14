@@ -306,7 +306,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	if (!wrconn)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONNECTION_FAILURE),
-				 errmsg("streaming replication receiver \"%s\" could not connect to the primary server: %s",
+				 errmsg("WAL receiver \"%s\" could not connect to the primary server: %s",
 						appname, err)));
 
 	/*
@@ -497,7 +497,11 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 		 * on the new timeline.
 		 */
 		if (feedbackOnly)
+		{
+			if (WalRcvGetState() == WALRCV_STOPPING)
+				proc_exit(0);
 			started = walrcv_startfeedback(wrconn, slotname, feedbackTLI);
+		}
 		else
 		{
 			WalRcvStreamOptions options;
@@ -565,10 +569,15 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 				if (!RecoveryInProgress())
 					ereport(FATAL,
 							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("cannot continue WAL streaming, recovery has already ended")));
+							 errmsg("WAL receiver cannot continue because recovery has ended")));
 
 				/* Process any requests or signals received recently */
 				CHECK_FOR_INTERRUPTS();
+				if (feedbackOnly && WalRcvGetState() == WALRCV_STOPPING)
+				{
+					walrcv_endfeedback(wrconn);
+					proc_exit(0);
+				}
 
 				if (ConfigReloadPending)
 				{
@@ -852,12 +861,8 @@ WalRcvWaitForStartPosition(XLogRecPtr *startpoint, TimeLineID *startpointTLI)
 		}
 		if (walrcv->walRcvState == WALRCV_STOPPING)
 		{
-			/*
-			 * We should've received SIGTERM if the startup process wants us
-			 * to die, but might as well check it here too.
-			 */
 			SpinLockRelease(&walrcv->mutex);
-			proc_exit(1);
+			proc_exit(0);
 		}
 		SpinLockRelease(&walrcv->mutex);
 
@@ -1337,11 +1342,7 @@ XLogWalRcvSendReply(bool force, bool requestReply, bool checkApply)
 		 */
 		applyPtr = GetXLogReplayRecPtr(&replayTLI);
 		if (replayTLI != feedbackTLI)
-		{
-			elog(DEBUG1, "ending WAL receiver feedback because replay switched from timeline %u to %u",
-				 feedbackTLI, replayTLI);
-			proc_exit(0);
-		}
+			return;				/* startup will stop the old receiver */
 		writePtr = flushPtr = applyPtr;
 
 		/*
@@ -1508,7 +1509,7 @@ ProcessWalSndrMessage(XLogRecPtr walEnd, TimestampTz sendTime)
 		/* Copy because timestamptz_to_str returns a static buffer */
 		sendtime = pstrdup(timestamptz_to_str(sendTime));
 		receipttime = pstrdup(timestamptz_to_str(lastMsgReceiptTime));
-		applyDelay = GetReplicationApplyDelay();
+		applyDelay = feedbackOnly ? -1 : GetReplicationApplyDelay();
 
 		/* apply delay is not available */
 		if (applyDelay == -1)

@@ -78,6 +78,7 @@ static bool libpqrcv_startstreaming(WalReceiverConn *conn,
 									const WalRcvStreamOptions *options);
 static bool libpqrcv_startfeedback(WalReceiverConn *conn, const char *slotname,
 								   TimeLineID tli);
+static void libpqrcv_endfeedback(WalReceiverConn *conn);
 static void libpqrcv_endstreaming(WalReceiverConn *conn,
 								  TimeLineID *next_tli);
 static int	libpqrcv_receive(WalReceiverConn *conn, char **buffer,
@@ -110,6 +111,7 @@ static WalReceiverFunctionsType PQWalReceiverFunctions = {
 	.walrcv_readtimelinehistoryfile = libpqrcv_readtimelinehistoryfile,
 	.walrcv_startstreaming = libpqrcv_startstreaming,
 	.walrcv_startfeedback = libpqrcv_startfeedback,
+	.walrcv_endfeedback = libpqrcv_endfeedback,
 	.walrcv_endstreaming = libpqrcv_endstreaming,
 	.walrcv_receive = libpqrcv_receive,
 	.walrcv_send = libpqrcv_send,
@@ -640,6 +642,82 @@ libpqrcv_startfeedback(WalReceiverConn *conn, const char *slotname,
 	}
 	PQclear(res);
 	return true;
+}
+
+/*
+ * End our side of COPY, discard any last keepalives, and consume the
+ * command completion before disconnecting.  The server releases the slot
+ * before CommandComplete.  Bound the whole exchange, including when a
+ * configuration reload in the receiver itself initiates shutdown.
+ */
+static void
+libpqrcv_endfeedback(WalReceiverConn *conn)
+{
+	PGconn	   *pgconn = conn->streamConn;
+	TimestampTz deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+													   WALRCV_FEEDBACK_END_TIMEOUT_MS);
+	bool		copy_done = false;
+
+	if (PQsetnonblocking(pgconn, 1) != 0 || PQputCopyEnd(pgconn, NULL) != 1)
+		goto conn_error;
+
+	for (;;)
+	{
+		int			pending;
+		int			events;
+		long		remaining;
+
+		CHECK_FOR_INTERRUPTS();
+		remaining = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
+		if (remaining == 0)
+		{
+			ereport(LOG, errmsg("timed out ending WAL receiver feedback"));
+			return;
+		}
+		pending = PQflush(pgconn);
+		if (pending < 0)
+			goto conn_error;
+
+		if (!copy_done)
+		{
+			char	   *buf;
+			int			len = PQgetCopyData(pgconn, &buf, 1);
+
+			if (len > 0)
+			{
+				PQfreemem(buf);
+				continue;
+			}
+			if (len < -1)
+				goto conn_error;
+			copy_done = (len == -1);
+		}
+		if (copy_done && !PQisBusy(pgconn))
+		{
+			PGresult   *res = PQgetResult(pgconn);
+			bool		complete = PQresultStatus(res) == PGRES_COMMAND_OK;
+
+			PQclear(res);
+			if (!complete)
+				goto conn_error;
+			return;				/* no need for ReadyForQuery on disconnect */
+		}
+		events = WaitLatchOrSocket(MyLatch, WL_LATCH_SET | WL_SOCKET_READABLE |
+								   WL_EXIT_ON_PM_DEATH | WL_TIMEOUT |
+								   (pending ? WL_SOCKET_WRITEABLE : 0),
+								   PQsocket(pgconn), remaining,
+								   WAIT_EVENT_LIBPQWALRECEIVER_RECEIVE);
+		if (events & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		if ((events & WL_SOCKET_READABLE) && !PQconsumeInput(pgconn))
+			goto conn_error;
+	}
+
+conn_error:
+	ereport(ERROR,
+			(errcode(ERRCODE_CONNECTION_FAILURE),
+			 errmsg("could not end WAL receiver feedback: %s",
+					pchomp(PQerrorMessage(pgconn)))));
 }
 
 /*
