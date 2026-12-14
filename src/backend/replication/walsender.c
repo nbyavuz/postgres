@@ -855,6 +855,16 @@ HandleUploadManifestPacket(StringInfo buf, off_t *offset,
 	return false;
 }
 
+/* Check the slot acquired for physical replication. */
+static void
+CheckPhysicalSlot(void)
+{
+	if (SlotIsLogical(MyReplicationSlot))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot use a logical replication slot for physical replication")));
+}
+
 /*
  * Handle START_REPLICATION command.
  *
@@ -893,10 +903,7 @@ StartReplication(StartReplicationCmd *cmd)
 	if (cmd->slotname)
 	{
 		ReplicationSlotAcquire(cmd->slotname, true, true);
-		if (SlotIsLogical(MyReplicationSlot))
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("cannot use a logical replication slot for physical replication")));
+		CheckPhysicalSlot();
 
 		/*
 		 * We don't need to verify the slot's restart_lsn here; instead we

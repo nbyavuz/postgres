@@ -45,6 +45,7 @@
 #include "common/file_utils.h"
 #include "common/string.h"
 #include "miscadmin.h"
+#include "nodes/lockoptions.h"
 #include "pgstat.h"
 #include "postmaster/interrupt.h"
 #include "replication/logicallauncher.h"
@@ -187,6 +188,8 @@ static XLogRecPtr ss_oldest_flush_lsn = InvalidXLogRecPtr;
 static void ReplicationSlotShmemExit(int code, Datum arg);
 static bool IsSlotForConflictCheck(const char *name);
 static void ReplicationSlotDropPtr(ReplicationSlot *slot);
+static void ReplicationSlotAcquireInternal(const char *name, LockWaitPolicy waitpolicy,
+										   bool error_if_invalid);
 
 /* internal persistency functions */
 static void RestoreSlotFromDisk(const char *name);
@@ -630,6 +633,14 @@ ReplicationSlotName(int index, Name name)
 void
 ReplicationSlotAcquire(const char *name, bool nowait, bool error_if_invalid)
 {
+	ReplicationSlotAcquireInternal(name, nowait ? LockWaitError : LockWaitBlock,
+								   error_if_invalid);
+}
+
+static void
+ReplicationSlotAcquireInternal(const char *name, LockWaitPolicy waitpolicy,
+							   bool error_if_invalid)
+{
 	ReplicationSlot *s;
 	ProcNumber	active_proc;
 	int			active_pid;
@@ -675,7 +686,7 @@ retry:
 		 * up not sleeping, but we don't want to do this while holding the
 		 * spinlock.)
 		 */
-		if (!nowait)
+		if (waitpolicy == LockWaitBlock)
 			ConditionVariablePrepareToSleep(&s->active_cv);
 
 		/*
@@ -705,7 +716,7 @@ retry:
 	 */
 	if (active_proc != MyProcNumber)
 	{
-		if (!nowait)
+		if (waitpolicy == LockWaitBlock)
 		{
 			/* Wait here until we get signaled, and then restart */
 			ConditionVariableSleep(&s->active_cv,
@@ -719,7 +730,7 @@ retry:
 				 errmsg("replication slot \"%s\" is active for PID %d",
 						NameStr(s->data.name), active_pid)));
 	}
-	else if (!nowait)
+	else if (waitpolicy == LockWaitBlock)
 		ConditionVariableCancelSleep(); /* no sleep needed after all */
 
 	/* We made this slot active, so it's ours now. */
