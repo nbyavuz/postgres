@@ -2628,14 +2628,11 @@ ProcessStandbyMessage(void)
 			return;
 
 		case PqReplMsg_HotStandbyFeedback:
-			/* In feedback mode, only standby status updates are allowed. */
-			if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
-				break;
 			ProcessStandbyHSFeedbackMessage();
 			return;
 
 		case PqReplMsg_PrimaryStatusRequest:
-			/* In feedback mode, only standby status updates are allowed. */
+			/* A feedback-only sender doesn't stream WAL. */
 			if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
 				break;
 			ProcessStandbyPSRequestMessage();

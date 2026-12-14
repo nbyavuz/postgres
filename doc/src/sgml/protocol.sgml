@@ -3022,7 +3022,8 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
        Starts a feedback-only session on a physical replication connection.
        The server enters bidirectional COPY mode but sends no WAL data.
        The client can send <link linkend="protocol-replication-standby-status-update">standby
-       status updates</link>; any other CopyData message type from the client
+       status updates</link> and <link linkend="protocol-replication-hot-standby-feedback-message">hot
+       standby feedback</link>; any other CopyData message type from the client
        causes the server to close the connection.  A status update can request
        a <link linkend="protocol-replication-primary-keepalive-message">keepalive</link>,
        whose WAL location is the server's flush position.
