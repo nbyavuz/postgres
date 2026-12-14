@@ -14,6 +14,7 @@
 
 #include <netdb.h>
 
+#include "access/transam.h"
 #include "access/xlog.h"
 #include "access/xlogdefs.h"
 #include "pgtime.h"
@@ -26,6 +27,7 @@
 
 /* user-settable parameters */
 extern PGDLLIMPORT int wal_receiver_status_interval;
+extern PGDLLIMPORT int archive_replay_feedback_interval;
 extern PGDLLIMPORT int wal_receiver_timeout;
 extern PGDLLIMPORT bool hot_standby_feedback;
 
@@ -35,6 +37,9 @@ extern PGDLLIMPORT bool hot_standby_feedback;
  * XXX: Should this move to pg_config_manual.h?
  */
 #define MAXCONNINFO		1024
+
+/* Bound hand-off while a feedback connection or report is in flight. */
+#define WALRCV_FEEDBACK_END_TIMEOUT_MS	5000
 
 /* Can we allow the standby to accept replication connection from another standby? */
 #define AllowCascadeReplication() (EnableHotStandby && max_wal_senders > 0)
@@ -49,6 +54,7 @@ typedef enum
 								 * initialized yet */
 	WALRCV_CONNECTING,			/* connecting to upstream server */
 	WALRCV_STREAMING,			/* walreceiver is streaming */
+	WALRCV_FEEDBACK,			/* reporting replay without receiving WAL */
 	WALRCV_WAITING,				/* stopped streaming, waiting for orders */
 	WALRCV_RESTARTING,			/* asked to restart streaming */
 	WALRCV_STOPPING,			/* requested to stop, but still running */
@@ -70,6 +76,7 @@ typedef struct
 
 	/* Its current state */
 	WalRcvState walRcvState;
+	bool		feedbackOnly;
 	ConditionVariable walRcvStoppedCV;
 
 	/*
@@ -325,6 +332,12 @@ typedef void (*walrcv_readtimelinehistoryfile_fn) (WalReceiverConn *conn,
 typedef bool (*walrcv_startstreaming_fn) (WalReceiverConn *conn,
 										  const WalRcvStreamOptions *options);
 
+/* Issue one replay report and consume its result on a reusable connection. */
+typedef void (*walrcv_reportreplay_fn) (WalReceiverConn *conn,
+										const char *slotname, TimeLineID tli,
+										XLogRecPtr replay, bool has_horizons,
+										FullTransactionId xmin, FullTransactionId catalog_xmin);
+
 /*
  * walrcv_endstreaming_fn
  *
@@ -424,6 +437,7 @@ typedef struct WalReceiverFunctionsType
 	walrcv_server_version_fn walrcv_server_version;
 	walrcv_readtimelinehistoryfile_fn walrcv_readtimelinehistoryfile;
 	walrcv_startstreaming_fn walrcv_startstreaming;
+	walrcv_reportreplay_fn walrcv_reportreplay;
 	walrcv_endstreaming_fn walrcv_endstreaming;
 	walrcv_receive_fn walrcv_receive;
 	walrcv_send_fn walrcv_send;
@@ -454,6 +468,8 @@ extern PGDLLIMPORT WalReceiverFunctionsType *WalReceiverFunctions;
 	WalReceiverFunctions->walrcv_readtimelinehistoryfile(conn, tli, filename, content, size)
 #define walrcv_startstreaming(conn, options) \
 	WalReceiverFunctions->walrcv_startstreaming(conn, options)
+#define walrcv_reportreplay(conn, slotname, tli, replay, has_horizons, xmin, catalog_xmin) \
+	WalReceiverFunctions->walrcv_reportreplay(conn, slotname, tli, replay, has_horizons, xmin, catalog_xmin)
 #define walrcv_endstreaming(conn, next_tli) \
 	WalReceiverFunctions->walrcv_endstreaming(conn, next_tli)
 #define walrcv_receive(conn, buffer, wait_fd) \
@@ -498,6 +514,7 @@ extern void ShutdownWalRcv(void);
 extern bool WalRcvStreaming(void);
 extern bool WalRcvRunning(void);
 extern WalRcvState WalRcvGetState(void);
+extern bool RequestWalReceiverFeedback(const char *conninfo, const char *slotname);
 extern void RequestXLogStreaming(TimeLineID tli, XLogRecPtr recptr,
 								 const char *conninfo, const char *slotname,
 								 bool create_temp_slot);

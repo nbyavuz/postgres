@@ -36,6 +36,29 @@ Walreceiver sends information about replication progress to the primary server
 whenever it either writes or flushes new WAL, or the specified interval elapses.
 This is used for reporting purpose.
 
+After a stream or streaming connection attempt fails, startup requests a
+feedback-only receiver with RequestWalReceiverFeedback() once it replays WAL
+from the archive or pg_wal, if archive_replay_feedback_interval is positive
+and primary_conninfo and primary_slot_name are set.  Initial archive replay
+and a normal end of timeline alone do not start feedback.  A receiver that
+was reporting before startup probed the old timeline can resume feedback
+when startup discovers a new timeline to replay from the archive.
+If the feedback connection fails, the standby continues replay. As replay
+crosses WAL segment boundaries, startup can request another feedback-only
+walreceiver, provided wal_retrieve_retry_interval has elapsed since its last
+request. Each REPORT_REPLAY command carries the completed replay LSN and
+timeline together, plus the standby horizons when available. The upstream
+validates the report and releases its named physical slot before returning
+the result. A busy slot is skipped. The receiver keeps its connection open
+and reports again at the next interval, without fetching or writing WAL.
+The walreceiver exits if the upstream does not support REPORT_REPLAY.
+
+RequestXLogStreaming() stops a feedback-only receiver before launching a WAL
+writer; archive restoration and streaming must never both write the same file.
+An idle reporter has no slot to release. An in-flight report normally
+completes before the receiver exits. If the peer is unresponsive, startup
+bounds the wait and a later connection may need to retry.
+
 Walsender IPC
 -------------
 

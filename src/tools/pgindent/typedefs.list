@@ -4442,6 +4442,7 @@ walrcv_get_senderinfo_fn
 walrcv_identify_system_fn
 walrcv_readtimelinehistoryfile_fn
 walrcv_receive_fn
+walrcv_reportreplay_fn
 walrcv_send_fn
 walrcv_server_version_fn
 walrcv_startstreaming_fn

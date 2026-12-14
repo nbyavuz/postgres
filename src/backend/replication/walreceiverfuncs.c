@@ -24,6 +24,7 @@
 
 #include "access/xlog_internal.h"
 #include "access/xlogrecovery.h"
+#include "miscadmin.h"
 #include "pgstat.h"
 #include "replication/walreceiver.h"
 #include "storage/pmsignal.h"
@@ -37,7 +38,7 @@ WalRcvData *WalRcv = NULL;
 
 static void WalRcvShmemRequest(void *arg);
 static void WalRcvShmemInit(void *arg);
-static void RequestWalReceiver(TimeLineID tli, XLogRecPtr recptr,
+static void RequestWalReceiver(bool feedbackOnly, TimeLineID tli, XLogRecPtr recptr,
 							   const char *conninfo, const char *slotname,
 							   bool create_temp_slot);
 
@@ -76,7 +77,7 @@ WalRcvShmemInit(void *arg)
 
 /* Return the walreceiver state after checking for a startup timeout. */
 static WalRcvState
-WalRcvGetStateWithTimeout(void)
+WalRcvGetStateWithTimeout(bool *feedbackOnly)
 {
 	WalRcvData *walrcv = WalRcv;
 	WalRcvState state;
@@ -86,6 +87,8 @@ WalRcvGetStateWithTimeout(void)
 
 	state = walrcv->walRcvState;
 	startTime = walrcv->startTime;
+	if (feedbackOnly)
+		*feedbackOnly = walrcv->feedbackOnly;
 
 	SpinLockRelease(&walrcv->mutex);
 
@@ -123,7 +126,7 @@ WalRcvGetStateWithTimeout(void)
 bool
 WalRcvRunning(void)
 {
-	return WalRcvGetStateWithTimeout() != WALRCV_STOPPED;
+	return WalRcvGetStateWithTimeout(NULL) != WALRCV_STOPPED;
 }
 
 /* Return the state of the walreceiver. */
@@ -147,10 +150,12 @@ WalRcvGetState(void)
 bool
 WalRcvStreaming(void)
 {
-	WalRcvState state = WalRcvGetStateWithTimeout();
+	bool		feedbackOnly;
+	WalRcvState state = WalRcvGetStateWithTimeout(&feedbackOnly);
 
-	return state == WALRCV_STREAMING || state == WALRCV_STARTING ||
-		state == WALRCV_CONNECTING || state == WALRCV_RESTARTING;
+	return !feedbackOnly &&
+		(state == WALRCV_STREAMING || state == WALRCV_STARTING ||
+		 state == WALRCV_CONNECTING || state == WALRCV_RESTARTING);
 }
 
 /*
@@ -162,6 +167,8 @@ ShutdownWalRcv(void)
 {
 	WalRcvData *walrcv = WalRcv;
 	pid_t		walrcvpid = 0;
+	ProcNumber	wake_proc = INVALID_PROC_NUMBER;
+	TimestampTz deadline = 0;
 	bool		stopped = false;
 
 	/*
@@ -181,8 +188,11 @@ ShutdownWalRcv(void)
 
 		case WALRCV_CONNECTING:
 		case WALRCV_STREAMING:
+		case WALRCV_FEEDBACK:
 		case WALRCV_WAITING:
 		case WALRCV_RESTARTING:
+			if (walrcv->feedbackOnly || walrcv->walRcvState == WALRCV_WAITING)
+				wake_proc = walrcv->procno;
 			walrcv->walRcvState = WALRCV_STOPPING;
 			pg_fallthrough;
 		case WALRCV_STOPPING:
@@ -198,7 +208,14 @@ ShutdownWalRcv(void)
 	/*
 	 * Signal walreceiver process if it was still running.
 	 */
-	if (walrcvpid != 0)
+	if (wake_proc != INVALID_PROC_NUMBER)
+	{
+		/* A reporter can exit between commands, or finish one in flight. */
+		SetLatch(&GetPGProcByNumber(wake_proc)->procLatch);
+		deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+											   WALRCV_FEEDBACK_END_TIMEOUT_MS);
+	}
+	else if (walrcvpid != 0)
 		kill(walrcvpid, SIGTERM);
 
 	/*
@@ -207,9 +224,58 @@ ShutdownWalRcv(void)
 	 */
 	ConditionVariablePrepareToSleep(&walrcv->walRcvStoppedCV);
 	while (WalRcvRunning())
+	{
+		if (deadline != 0)
+		{
+			long		remaining = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
+
+			if (remaining > 0)
+			{
+				ConditionVariableTimedSleep(&walrcv->walRcvStoppedCV, remaining,
+											WAIT_EVENT_WAL_RECEIVER_EXIT);
+				continue;
+			}
+
+			/* The peer may be unreachable, even during connection setup. */
+			SpinLockAcquire(&walrcv->mutex);
+			if (walrcv->pid == walrcvpid)
+				kill(walrcvpid, SIGTERM);
+			SpinLockRelease(&walrcv->mutex);
+			deadline = 0;
+			continue;
+		}
 		ConditionVariableSleep(&walrcv->walRcvStoppedCV,
 							   WAIT_EVENT_WAL_RECEIVER_EXIT);
+	}
 	ConditionVariableCancelSleep();
+}
+
+/*
+ * Request a feedback-only receiver after startup has replayed a record and
+ * found more WAL in the archive or pg_wal.  Never interrupt an active or
+ * starting WAL stream.  Return true if a new receiver was requested.
+ */
+bool
+RequestWalReceiverFeedback(const char *conninfo, const char *slotname)
+{
+	WalRcvState state;
+
+	Assert(AmStartupProcess() && StandbyMode);
+	Assert(slotname != NULL && slotname[0] != '\0');
+	state = WalRcvGetStateWithTimeout(NULL);
+
+	/*
+	 * Only startup can restart a receiver left waiting at the end of a
+	 * timeline.  Replace it so feedback uses the requested connection
+	 * settings.
+	 */
+	if (state == WALRCV_WAITING)
+		ShutdownWalRcv();
+	else if (state != WALRCV_STOPPED)
+		return false;
+
+	RequestWalReceiver(true, 0, InvalidXLogRecPtr, conninfo, slotname, false);
+	return true;
 }
 
 /*
@@ -229,6 +295,12 @@ void
 RequestXLogStreaming(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
 					 const char *slotname, bool create_temp_slot)
 {
+	bool		feedbackOnly;
+
+	/* Streaming takes precedence, even if feedback is still connecting. */
+	if (WalRcvGetStateWithTimeout(&feedbackOnly) != WALRCV_STOPPED && feedbackOnly)
+		ShutdownWalRcv();
+
 	/*
 	 * We always start at the beginning of the segment. That prevents a broken
 	 * segment (i.e., with no records in the first half of a segment) from
@@ -238,13 +310,18 @@ RequestXLogStreaming(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
 	if (XLogSegmentOffset(recptr, wal_segment_size) != 0)
 		recptr -= XLogSegmentOffset(recptr, wal_segment_size);
 
-	RequestWalReceiver(tli, recptr, conninfo, slotname, create_temp_slot);
+	RequestWalReceiver(false, tli, recptr, conninfo, slotname, create_temp_slot);
 }
 
-/* Record startup's request, then launch or wake the receiver. */
+/*
+ * Record startup's request for streaming or feedback in shared memory.
+ * Ask the postmaster to start a walreceiver if it is stopped; otherwise
+ * wake the existing receiver.  A feedback request leaves the last stream's
+ * receive position and timeline unchanged.
+ */
 static void
-RequestWalReceiver(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
-				   const char *slotname, bool create_temp_slot)
+RequestWalReceiver(bool feedbackOnly, TimeLineID tli, XLogRecPtr recptr,
+				   const char *conninfo, const char *slotname, bool create_temp_slot)
 {
 	WalRcvData *walrcv = WalRcv;
 	bool		launch = false;
@@ -290,13 +367,22 @@ RequestWalReceiver(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
 	}
 	else
 		walrcv->walRcvState = WALRCV_RESTARTING;
+
+	/*
+	 * Clear the last reported upstream WAL end when starting or leaving
+	 * feedback mode.
+	 */
+	if (feedbackOnly || walrcv->feedbackOnly)
+		walrcv->latestWalEnd = InvalidXLogRecPtr;
+	walrcv->feedbackOnly = feedbackOnly;
 	walrcv->startTime = now;
 
 	/*
-	 * If this is the first startup of walreceiver (on this timeline),
-	 * initialize flushedUpto and latestChunkStart to the starting point.
+	 * Seed receipt positions on the first streaming request on a timeline. A
+	 * feedback-only request must preserve the last real stream's positions.
 	 */
-	if (!XLogRecPtrIsValid(walrcv->receiveStart) || walrcv->receivedTLI != tli)
+	if (!feedbackOnly &&
+		(!XLogRecPtrIsValid(walrcv->receiveStart) || walrcv->receivedTLI != tli))
 	{
 		walrcv->flushedUpto = recptr;
 		walrcv->receivedTLI = tli;
@@ -308,8 +394,11 @@ RequestWalReceiver(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
 		 */
 		pg_atomic_write_membarrier_u64(&walrcv->writtenUpto, recptr);
 	}
-	walrcv->receiveStart = recptr;
-	walrcv->receiveStartTLI = tli;
+	if (!feedbackOnly)
+	{
+		walrcv->receiveStart = recptr;
+		walrcv->receiveStartTLI = tli;
+	}
 
 	walrcv_proc = walrcv->procno;
 

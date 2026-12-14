@@ -76,6 +76,9 @@ static void libpqrcv_readtimelinehistoryfile(WalReceiverConn *conn,
 											 char **content, size_t *len);
 static bool libpqrcv_startstreaming(WalReceiverConn *conn,
 									const WalRcvStreamOptions *options);
+static void libpqrcv_reportreplay(WalReceiverConn *conn, const char *slotname,
+								  TimeLineID tli, XLogRecPtr replay, bool has_horizons,
+								  FullTransactionId xmin, FullTransactionId catalog_xmin);
 static void libpqrcv_endstreaming(WalReceiverConn *conn,
 								  TimeLineID *next_tli);
 static int	libpqrcv_receive(WalReceiverConn *conn, char **buffer,
@@ -107,6 +110,7 @@ static WalReceiverFunctionsType PQWalReceiverFunctions = {
 	.walrcv_server_version = libpqrcv_server_version,
 	.walrcv_readtimelinehistoryfile = libpqrcv_readtimelinehistoryfile,
 	.walrcv_startstreaming = libpqrcv_startstreaming,
+	.walrcv_reportreplay = libpqrcv_reportreplay,
 	.walrcv_endstreaming = libpqrcv_endstreaming,
 	.walrcv_receive = libpqrcv_receive,
 	.walrcv_send = libpqrcv_send,
@@ -597,6 +601,113 @@ appendQuotedString(StringInfo buf, const char *str, char quote)
 
 #define appendQuotedIdentifier(b, s)	appendQuotedString(b, s, '"')
 #define appendQuotedLiteral(b, s)		appendQuotedString(b, s, '\'')
+
+/*
+ * Send one report. Wait for its result and ReadyForQuery before reusing the
+ * connection. No slot is held while the reporter sleeps between commands.
+ */
+static void
+libpqrcv_reportreplay(WalReceiverConn *conn, const char *slotname,
+					  TimeLineID tli, XLogRecPtr replay, bool has_horizons,
+					  FullTransactionId xmin, FullTransactionId catalog_xmin)
+{
+	PGconn	   *pgconn = conn->streamConn;
+	StringInfoData cmd;
+	int			timeout;
+	TimestampTz deadline;
+	bool		received = false;
+
+	Assert(!conn->logical);
+	Assert(slotname != NULL && slotname[0] != '\0' && tli != 0);
+
+	/* A report must finish even when streaming timeouts are disabled. */
+	timeout = wal_receiver_timeout > 0 ? wal_receiver_timeout : WALRCV_FEEDBACK_END_TIMEOUT_MS;
+	deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), timeout);
+
+	initStringInfo(&cmd);
+	appendStringInfoString(&cmd, "REPORT_REPLAY SLOT ");
+	appendQuotedIdentifier(&cmd, slotname);
+	appendStringInfo(&cmd, " TIMELINE %u %X/%08X", tli, LSN_FORMAT_ARGS(replay));
+	if (has_horizons)
+		appendStringInfo(&cmd, " (%u:%u, %u:%u)",
+						 EpochFromFullTransactionId(xmin), XidFromFullTransactionId(xmin),
+						 EpochFromFullTransactionId(catalog_xmin), XidFromFullTransactionId(catalog_xmin));
+	if (PQsetnonblocking(pgconn, 1) != 0 || !PQsendQuery(pgconn, cmd.data))
+		goto conn_error;
+	pfree(cmd.data);
+
+	for (;;)
+	{
+		int			pending;
+		int			events;
+		long		remaining;
+
+		CHECK_FOR_INTERRUPTS();
+		remaining = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
+		if (remaining == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_CONNECTION_FAILURE),
+					 errmsg("timed out waiting for replay report result")));
+		pending = PQflush(pgconn);
+		if (pending < 0)
+			goto conn_error;
+
+		if (!PQisBusy(pgconn))
+		{
+			PGresult   *res = PQgetResult(pgconn);
+			const char *status;
+
+			if (!res)
+			{
+				if (received && PQstatus(pgconn) == CONNECTION_OK)
+					return;
+				goto conn_error;
+			}
+			if (PQresultStatus(res) == PGRES_FATAL_ERROR)
+			{
+				const char *state = PQresultErrorField(res, PG_DIAG_SQLSTATE);
+				int			code = state && strlen(state) == 5 ?
+					MAKE_SQLSTATE(state[0], state[1], state[2], state[3], state[4]) :
+					ERRCODE_CONNECTION_FAILURE;
+				char	   *msg = pchomp(PQresultErrorMessage(res));
+
+				PQclear(res);
+				ereport(ERROR,
+						(errcode(code), errmsg("could not report standby replay: %s", msg)));
+			}
+			status = !received && PQresultStatus(res) == PGRES_TUPLES_OK &&
+				PQntuples(res) == 1 && PQnfields(res) == 1 ?
+				PQgetvalue(res, 0, 0) : "";
+			if (strcmp(status, "ok") != 0 && strcmp(status, "busy") != 0 &&
+				strcmp(status, "ignored") != 0)
+			{
+				PQclear(res);
+				ereport(ERROR,
+						(errcode(ERRCODE_PROTOCOL_VIOLATION),
+						 errmsg("unexpected result for REPORT_REPLAY")));
+			}
+			elog(DEBUG2, "replay report for slot \"%s\": %s", slotname, status);
+			PQclear(res);
+			received = true;
+			continue;
+		}
+		events = WaitLatchOrSocket(MyLatch, WL_LATCH_SET | WL_SOCKET_READABLE |
+								   WL_EXIT_ON_PM_DEATH | WL_TIMEOUT |
+								   (pending ? WL_SOCKET_WRITEABLE : 0),
+								   PQsocket(pgconn), remaining,
+								   WAIT_EVENT_LIBPQWALRECEIVER_RECEIVE);
+		if (events & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		if ((events & WL_SOCKET_READABLE) && !PQconsumeInput(pgconn))
+			goto conn_error;
+	}
+
+conn_error:
+	ereport(ERROR,
+			(errcode(ERRCODE_CONNECTION_FAILURE),
+			 errmsg("could not report standby replay: %s",
+					pchomp(PQerrorMessage(pgconn)))));
+}
 
 /*
  * Start streaming WAL data from given streaming options.
