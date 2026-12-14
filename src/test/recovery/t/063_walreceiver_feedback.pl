@@ -10,8 +10,13 @@ use PostgreSQL::Test::Utils;
 use Test::More;
 
 my $primary = PostgreSQL::Test::Cluster->new('primary');
-$primary->init(allows_streaming => 1, has_archiving => 1);
-$primary->append_conf('postgresql.conf', "wal_keep_size = '128MB'");
+$primary->init(allows_streaming => 'logical', has_archiving => 1);
+$primary->append_conf(
+	'postgresql.conf', qq(
+wal_keep_size = '128MB'
+autovacuum = off
+synchronized_standby_slots = 'feedback'
+));
 $primary->start;
 $primary->safe_psql('postgres', 'CREATE TABLE t (i integer)');
 $primary->safe_psql('postgres',
@@ -43,9 +48,12 @@ for my $file (grep { /^00000002[0-9A-F]{16}$/ }
 	copy($primary->archive_dir . "/$file", $standby->data_dir . '/pg_wal')
 	  or die "copy $file: $!";
 }
+my $connstr = $primary->connstr;
 $standby->append_conf(
 	'postgresql.conf', qq(
+primary_conninfo = '$connstr dbname=postgres'
 primary_slot_name = 'feedback'
+hot_standby_feedback = off
 recovery_min_apply_delay = '1d'
 max_standby_archive_delay = -1
 wal_receiver_status_interval = 1
@@ -76,6 +84,15 @@ is( $standby->safe_psql(
 	'streaming',
 	'caught-up stream is still streaming');
 
+# Make the failover slot available to sync, but leave hot standby feedback
+# off until streaming has stopped. No XIDs should be consumed before sync.
+$primary->safe_psql(
+	'postgres', q{
+	SELECT pg_create_logical_replication_slot('failover', 'test_decoding', failover => true);
+	SELECT pg_log_standby_snapshot();
+});
+$primary->wait_for_catchup('standby', 'replay');
+
 # Keep startup paused until the stream is gone and the transaction is archived.
 $standby->safe_psql('postgres', 'SELECT pg_wal_replay_pause()');
 $standby->wait_for_event('startup', 'RecoveryPause');
@@ -87,9 +104,17 @@ $standby->poll_query_until('postgres',
   or die 'standby did not lose the stream';
 my $received = $standby->lsn('receive');
 
-# Hold replay at the archived commit while checking feedback and reloads.
-$standby->append_conf('postgresql.conf', "recovery_min_apply_delay = '1d'");
+# Sync the logical slot after the disconnect, then hold archive replay at the
+# next commit while checking feedback and reloads.
+$standby->append_conf(
+	'postgresql.conf', qq(
+hot_standby_feedback = on
+recovery_min_apply_delay = '1d'
+));
 $standby->reload;
+$standby->safe_psql('postgres', 'SELECT pg_sync_replication_slots()');
+my $catalog_xmin = $standby->slot('failover')->{catalog_xmin};
+
 $primary->safe_psql('postgres', 'INSERT INTO t VALUES (3)');
 archive_segment();
 $standby->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
@@ -124,6 +149,12 @@ my $feedback_pid = $primary->slot('feedback')->{active_pid};
 # and switch to streaming before we observe the sender's next report.
 my $blocker = $standby->background_psql('postgres');
 $blocker->query_safe('BEGIN; LOCK t IN ACCESS SHARE MODE');
+$primary->safe_psql(
+	'postgres', q{
+	CREATE TABLE churn (i integer);
+	DROP TABLE churn;
+	SELECT pg_log_standby_snapshot();
+});
 my $marker = $primary->safe_psql('postgres',
 	"SELECT pg_create_restore_point('archive_target')");
 $primary->safe_psql('postgres',
@@ -143,12 +174,35 @@ is( $standby->safe_psql(
 	't',
 	'standby replayed the restore point without streaming');
 
+# Consume the primary slot past the catalog change. Only the physical slot
+# should still protect the standby slot's older catalog horizon at VACUUM.
+like(
+	$primary->safe_psql(
+		'postgres',
+		"SELECT data FROM pg_logical_slot_get_changes('failover', '$marker', NULL)"
+	),
+	qr/table public\.t: INSERT: i\[integer\]:3/,
+	'archive feedback allowed the primary to decode the insert');
+isnt($primary->slot('failover')->{catalog_xmin},
+	$catalog_xmin,
+	'the primary logical slot released its old catalog horizon');
+is($primary->slot('feedback')->{catalog_xmin},
+	$catalog_xmin, 'the physical slot protects the standby logical slot');
+$primary->safe_psql('postgres', 'VACUUM pg_class');
+archive_segment();
+
 # This insert is in the next, unarchived segment.
 $primary->safe_psql('postgres', 'INSERT INTO t VALUES (4)');
 $blocker->quit;
 $primary->wait_for_catchup('standby', 'replay');
 is($standby->safe_psql('postgres', 'SELECT max(i) FROM t'),
 	'4', 'streaming delivered new WAL');
+is( $standby->safe_psql(
+		'postgres', q{
+	SELECT synced AND NOT temporary AND invalidation_reason IS NULL
+	FROM pg_replication_slots WHERE slot_name = 'failover'}),
+	't',
+	'the synced failover slot survived replay of catalog cleanup');
 
 done_testing();
 
