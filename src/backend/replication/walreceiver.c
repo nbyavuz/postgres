@@ -544,7 +544,8 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 
 			/* Send initial reply/feedback messages. */
 			XLogWalRcvSendReply(true, feedbackOnly, false);
-			XLogWalRcvSendHSFeedback(true);
+			if (!feedbackOnly)
+				XLogWalRcvSendHSFeedback(true);
 
 			/* Loop until end-of-streaming or error */
 			for (;;)
@@ -577,7 +578,10 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 					now = GetCurrentTimestamp();
 					for (int i = 0; i < NUM_WALRCV_WAKEUPS; ++i)
 						WalRcvComputeNextWakeup(i, now);
-					XLogWalRcvSendHSFeedback(true);
+					if (feedbackOnly)
+						XLogWalRcvSendReply(true, false, false);
+					else
+						XLogWalRcvSendHSFeedback(true);
 				}
 
 				/* See if we can read data immediately */
@@ -1339,6 +1343,13 @@ XLogWalRcvSendReply(bool force, bool requestReply, bool checkApply)
 			proc_exit(0);
 		}
 		writePtr = flushPtr = applyPtr;
+
+		/*
+		 * Sample the horizons after replay, then send them first. A primary
+		 * that uses this position to release failover slot decoding must
+		 * already protect the catalog rows still needed at this position.
+		 */
+		XLogWalRcvSendHSFeedback(true);
 	}
 	else
 	{
@@ -1390,15 +1401,12 @@ XLogWalRcvSendHSFeedback(bool immed)
 	/* initially true so we always send at least one feedback message */
 	static bool primary_has_standby_xmin = true;
 
-	/* START_FEEDBACK currently accepts only standby status updates. */
-	if (feedbackOnly)
-		return;
-
 	/*
 	 * If the user doesn't want status to be reported to the primary, be sure
 	 * to exit before doing anything at all.
 	 */
-	if ((wal_receiver_status_interval <= 0 || !hot_standby_feedback) &&
+	if ((!hot_standby_feedback ||
+		 (!feedbackOnly && wal_receiver_status_interval <= 0)) &&
 		!primary_has_standby_xmin)
 		return;
 
@@ -1547,11 +1555,7 @@ WalRcvComputeNextWakeup(WalRcvWakeupReason reason, TimestampTz now)
 			break;
 		case WALRCV_WAKEUP_HSFEEDBACK:
 
-			/*
-			 * START_FEEDBACK accepts replay reports, not xmin feedback.
-			 * XLogWalRcvSendHSFeedback() won't rearm this timer in feedback
-			 * mode, so an expired deadline would keep waking the receiver.
-			 */
+			/* In feedback mode, send the horizons with each replay report. */
 			if (feedbackOnly || !hot_standby_feedback || wal_receiver_status_interval <= 0)
 				wakeup[reason] = TIMESTAMP_INFINITY;
 			else
