@@ -37,6 +37,9 @@ WalRcvData *WalRcv = NULL;
 
 static void WalRcvShmemRequest(void *arg);
 static void WalRcvShmemInit(void *arg);
+static void RequestWalReceiver(TimeLineID tli, XLogRecPtr recptr,
+							   const char *conninfo, const char *slotname,
+							   bool create_temp_slot);
 
 const ShmemCallbacks WalRcvShmemCallbacks = {
 	.request_fn = WalRcvShmemRequest,
@@ -226,11 +229,6 @@ void
 RequestXLogStreaming(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
 					 const char *slotname, bool create_temp_slot)
 {
-	WalRcvData *walrcv = WalRcv;
-	bool		launch = false;
-	pg_time_t	now = (pg_time_t) time(NULL);
-	ProcNumber	walrcv_proc;
-
 	/*
 	 * We always start at the beginning of the segment. That prevents a broken
 	 * segment (i.e., with no records in the first half of a segment) from
@@ -239,6 +237,19 @@ RequestXLogStreaming(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
 	 */
 	if (XLogSegmentOffset(recptr, wal_segment_size) != 0)
 		recptr -= XLogSegmentOffset(recptr, wal_segment_size);
+
+	RequestWalReceiver(tli, recptr, conninfo, slotname, create_temp_slot);
+}
+
+/* Record startup's request, then launch or wake the receiver. */
+static void
+RequestWalReceiver(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
+				   const char *slotname, bool create_temp_slot)
+{
+	WalRcvData *walrcv = WalRcv;
+	bool		launch = false;
+	pg_time_t	now = (pg_time_t) time(NULL);
+	ProcNumber	walrcv_proc;
 
 	SpinLockAcquire(&walrcv->mutex);
 
