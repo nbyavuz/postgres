@@ -1162,9 +1162,7 @@ jobs:
 
       - name: Test ssl
         timeout-minutes: 15
-        run: |
-          set with_ssl=openssl
-          perl src/tools/msvc/vcregress.pl taptest ./src/test/ssl/
+        run: perl src/tools/msvc/vcregress.pl taptest ./src/test/ssl/
 
       - name: Test subscription
         timeout-minutes: 15
