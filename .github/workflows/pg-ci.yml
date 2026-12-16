@@ -1060,7 +1060,7 @@ jobs:
       - *ccache_restore_branch_step
 
       - name: Setup
-        run: echo "COPT=-Werror" > src/Makefile.custom
+        run: printf '%s\n' 'COPT = -Werror' 'CXXFLAGS += -Werror' > src/Makefile.custom
 
       # gcc, cassert off, dtrace on
       - name: gcc warnings + (dtrace)
