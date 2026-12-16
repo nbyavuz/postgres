@@ -309,12 +309,6 @@ jobs:
           chown root:postgres /tmp/cores
           sysctl kernel.core_pattern='/tmp/cores/%e-%s-%p.core'
 
-          cat >> /etc/hosts <<-EOF
-            127.0.0.1 pg-loadbalancetest
-            127.0.0.2 pg-loadbalancetest
-            127.0.0.3 pg-loadbalancetest
-          EOF
-
       # By using a shell that includes su, the run commands themselves get
       # simpler. As there are quite a few commands that need to use su...
       - name: Configure
