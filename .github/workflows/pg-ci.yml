@@ -951,17 +951,14 @@ jobs:
           # Don't prefer mingw's perl
           echo C:/Strawberry/perl/bin >> "$GITHUB_PATH"
 
-      - &windows_install_deps_step
-        name: Install dependencies
+      - name: Install Meson
+        shell: pwsh
+        run: python -m pip install --upgrade meson
+
+      - &windows_install_ipc_run_step
+        name: Install IPC::Run
         shell: pwsh
         run: |
-          # meson is not preinstalled on the runner images. Install via pip
-          echo ::group::pip
-          python -m pip install --upgrade meson
-          if (!$?) { throw 'cmdfail' }
-          echo ::endgroup::
-
-          # Install IPC::Run.
           # - recommends_policy=0 keeps cpan from pulling in IO::Tty / IO::Pty,
           #   which don't build on Windows ("This module requires a POSIX
           #   compliant system to work").
@@ -970,12 +967,10 @@ jobs:
           #   handling). See upstream pg-vm-images commit ff5238afa3 and
           #   the thread at
           #   https://postgr.es/m/CAN55FZ06xanSbJdHe-CurjX_qNuBWZDEvS1kAk36L38YCtZXnw%40mail.gmail.com
-          echo ::group::cpan_ipc_run
           "o conf recommends_policy 0`no conf commit`nnotest install NJM/IPC-Run-20250809.0.tar.gz" | cpan
           if (!$?) { throw 'cmdfail' }
           perl -mIPC::Run -e 1
           if (!$?) { throw 'cmdfail' }
-          echo ::endgroup::
 
       - &window_setup_hosts_step
         name: Setup hosts file
@@ -1088,7 +1083,7 @@ jobs:
       - *windows_sysinfo_step
       - *windows_grant_acl_step
       - *windows_install_bison_flex_step
-      - *windows_install_deps_step
+      - *windows_install_ipc_run_step
       - *window_setup_hosts_step
       - *windows_setup_socket_dir_step
       - *windows_setup_debugger_step
