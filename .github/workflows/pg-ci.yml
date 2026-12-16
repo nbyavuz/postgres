@@ -1050,6 +1050,8 @@ jobs:
       # Use larger ccache cache as this job compiles with multiple
       # compilers / flag combinations.
       CCACHE_MAXSIZE: "1G"
+      # world-bin does not build these test modules and programs.
+      TEST_BUILD_DIRS: src/test/modules src/interfaces/libpq/test src/interfaces/ecpg/test
 
     steps:
       - *nix_sysinfo_step
@@ -1078,6 +1080,9 @@ jobs:
 
           make -s -j$(nproc) clean
           make -s -j$(nproc) world-bin
+          for dir in $TEST_BUILD_DIRS; do
+            make -s -j$(nproc) -C "$dir" all
+          done
 
       # gcc, cassert on, dtrace off
       - name: gcc warnings + (cassert)
@@ -1121,6 +1126,7 @@ jobs:
       - name: mingw warnings (cross compilation)
         if: ${{ !cancelled() }}
         env:
+          TEST_BUILD_DIRS: ''
           CONF: >-
             --host=x86_64-w64-mingw32ucrt
             --enable-cassert
