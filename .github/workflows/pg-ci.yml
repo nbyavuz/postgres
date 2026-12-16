@@ -993,7 +993,8 @@ jobs:
         run: src/tools/ci/gha_setup_windows_debugger.ps1
 
       # The Visual Studio version and edition depend on the runner image.
-      - name: Locate Visual Studio
+      - &windows_locate_visual_studio_step
+        name: Locate Visual Studio
         shell: pwsh
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
@@ -1106,14 +1107,7 @@ jobs:
           Write-Host "Using OpenSSL in $ossl"
           Add-Content $env:GITHUB_ENV "PG_CI_OPENSSL_DIR=$ossl"
 
-      # The Visual Studio version and edition depend on the runner image.
-      - name: Locate Visual Studio
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vcvarsall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvarsall.bat'
-          if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
-          Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
+      - *windows_locate_visual_studio_step
 
       - name: Configure
         run: |
