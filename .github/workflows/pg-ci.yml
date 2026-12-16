@@ -1156,7 +1156,8 @@ jobs:
       # - XXX: the -Wno-register avoids verbose warnings:
       #   https://postgr.es/m/20220308181837.aun3tdtdvao4vb7o%40alap3.anarazel.de
       ###
-      - name: headerscheck + cpluspluscheck
+      - name: Configure header checks
+        id: configure-headers
         if: ${{ !cancelled() }}
         run: |
           echo "::group::configure"
@@ -1167,12 +1168,14 @@ jobs:
           echo "::endgroup::"
 
           make -s -j$(nproc) clean
-          echo "::group::headerscheck"
-          make -s headerscheck EXTRAFLAGS='-fmax-errors=10'
-          echo "::endgroup::"
-          echo "::group::cpluspluscheck"
-          make -s cpluspluscheck EXTRAFLAGS='-Wno-register -fmax-errors=10'
-          echo "::endgroup::"
+
+      - name: headerscheck
+        if: ${{ !cancelled() && steps.configure-headers.outcome == 'success' }}
+        run: make -s headerscheck EXTRAFLAGS='-fmax-errors=10'
+
+      - name: cpluspluscheck
+        if: ${{ !cancelled() && steps.configure-headers.outcome == 'success' }}
+        run: make -s cpluspluscheck EXTRAFLAGS='-Wno-register -fmax-errors=10'
 
       - *ccache_decide_save_step
       - *ccache_save_step
