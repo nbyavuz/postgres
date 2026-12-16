@@ -1085,7 +1085,6 @@ jobs:
       - *windows_grant_acl_step
       - *windows_install_bison_flex_step
       - *windows_install_ipc_run_step
-      - *window_setup_hosts_step
       - *windows_setup_socket_dir_step
       - *windows_setup_debugger_step
 
