@@ -279,6 +279,29 @@ FROM read_stream_for_blocks('pin_test', ARRAY[39,38,37,36,35,34,33,32],
 			"pin depth in $first_read..$depth with $held other pins");
 	}
 
+	# Sampling the maximum pin depth cannot distinguish three single reads
+	# from one combined read.  Stop after the first buffer while all three
+	# pins are still in use, so no further read can start during look-ahead.
+  SKIP:
+	{
+		skip 'blocks 37 through 39 span segments', 2
+		  if 39 % $segment_blocks < 2;
+
+		$psql->query_safe(q{SELECT evict_rel('pin_test')});
+		my $log_start = -s $node->logfile;
+		is( $psql->query_safe(
+				q{
+SELECT blocknum
+FROM read_stream_for_blocks('pin_test', ARRAY[39,38,37,36,35,34,33,32],
+                            hold_pins => 22, use_batching => true, first_only => true);
+}),
+			'39',
+			'the first read returns the high end of the run');
+		ok( $node->log_contains(
+				qr/blocks read 3, I\/O requests 1\b/, $log_start),
+			'three available pins combine blocks 37 through 39');
+	}
+
 	$psql->quit();
 }
 
