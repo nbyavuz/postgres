@@ -58,7 +58,7 @@ test_backward_pin_pressure($node);
 
 SKIP:
 {
-	skip 'Injection points not supported by this build', 6
+	skip 'Injection points not supported by this build', 8
 	  unless $ENV{enable_injection_points} eq 'yes';
 
 	test_backward_short_read($node, 'worker');
@@ -289,6 +289,7 @@ sub test_backward_short_read
 {
 	my ($node, $method) = @_;
 	local $Test::Builder::Level = $Test::Builder::Level + 1;
+	my $log_start = -s $node->logfile;
 
 	is( $node->safe_psql(
 			'postgres', q{
@@ -310,6 +311,17 @@ DROP TABLE partial_read;
 }),
 		"32\n32",
 		"$method: partial backward reads put each tuple on its own page");
+
+	# Single-block reads also return the right tuples, but the injection
+	# hook only changes the result of a longer read.
+  SKIP:
+	{
+		skip 'need a multi-block segment', 1 if $segment_blocks < 2;
+		ok( $node->log_contains(
+				qr/short read inject point, changing result from \d+ to \d+/,
+				$log_start),
+			"$method: the injection hook shortened a backward read");
+	}
 }
 
 # Delay a later I/O that must be waited for during cleanup.  It must not
