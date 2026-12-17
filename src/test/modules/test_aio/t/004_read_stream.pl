@@ -21,6 +21,7 @@ TestAio::configure($node);
 $node->append_conf(
 	'postgresql.conf', qq(
 max_connections=8
+io_max_combine_limit=8
 io_method=worker
 ));
 
@@ -110,6 +111,28 @@ sub test_repeated_blocks
 		qq/SELECT * FROM read_stream_for_blocks('largeish_temp',
 		   ARRAY[0, 2, 2, 4, 4]);/);
 	ok(1, "$io_method: temp stream hitting the same block repeatedly");
+
+	# With io_uring, the first read can still be staged when we try to
+	# include the same block at the end of a combined read in this batch.
+	$psql->query_safe(
+		q{
+SET io_combine_limit = 8;
+SET effective_io_concurrency = 4;
+CREATE TEMP TABLE staged(k int);
+SELECT grow_rel('staged', 5);
+});
+	for my $blocks ('2,4,3,2', '4,2,3,4')
+	{
+		$psql->query_safe(q{SELECT evict_rel('staged')});
+		is( $psql->query_safe(
+				qq{
+SELECT array_agg(blocknum ORDER BY blockoff)
+FROM read_stream_for_blocks('staged', ARRAY[$blocks], use_batching => true);
+}),
+			"{$blocks}",
+			"$io_method: combined read encounters staged local block ($blocks)"
+		);
+	}
 
 	$psql->quit();
 }
