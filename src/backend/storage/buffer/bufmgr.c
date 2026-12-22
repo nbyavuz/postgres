@@ -8465,6 +8465,19 @@ buffer_stage_common(PgAioHandle *ioh, bool is_write, bool is_temp)
 	}
 }
 
+/* A read can have 128 failed pages, but the largest page offset is 127. */
+#define READV_COUNT_BITS	8
+#define READV_COUNT_MASK	((1 << READV_COUNT_BITS) - 1)
+#define READV_OFFSET_BITS	7
+#define READV_OFFSET_MASK	((1 << READV_OFFSET_BITS) - 1)
+
+StaticAssertDecl(PG_IOV_MAX <= READV_COUNT_MASK,
+				 "PG_IOV_MAX is too large for readv error counts");
+StaticAssertDecl(PG_IOV_MAX - 1 <= READV_OFFSET_MASK,
+				 "PG_IOV_MAX is too large for readv error offsets");
+StaticAssertDecl(1 + 1 + 2 * READV_COUNT_BITS + READV_OFFSET_BITS <= PGAIO_RESULT_ERROR_BITS,
+				 "PGAIO_RESULT_ERROR_BITS is insufficient for buffer_readv");
+
 /*
  * Decode readv errors as encoded by buffer_readv_encode_error().
  */
@@ -8478,10 +8491,6 @@ buffer_readv_decode_error(PgAioResult result,
 {
 	uint32		rem_error = result.error_data;
 
-	/* see static asserts in buffer_readv_encode_error */
-#define READV_COUNT_BITS	7
-#define READV_COUNT_MASK	((1 << READV_COUNT_BITS) - 1)
-
 	*zeroed_any = rem_error & 1;
 	rem_error >>= 1;
 
@@ -8494,8 +8503,8 @@ buffer_readv_decode_error(PgAioResult result,
 	*checkfail_count = rem_error & READV_COUNT_MASK;
 	rem_error >>= READV_COUNT_BITS;
 
-	*first_off = rem_error & READV_COUNT_MASK;
-	rem_error >>= READV_COUNT_BITS;
+	*first_off = rem_error & READV_OFFSET_MASK;
+	rem_error >>= READV_OFFSET_BITS;
 }
 
 /*
@@ -8506,7 +8515,7 @@ buffer_readv_decode_error(PgAioResult result,
  * - bit 1 indicates whether any checksum failure was ignored (1) or not (0)
  * - next READV_COUNT_BITS bits indicate the number of errored or zeroed pages
  * - next READV_COUNT_BITS bits indicate the number of checksum failures
- * - next READV_COUNT_BITS bits indicate the first offset of the first page
+ * - next READV_OFFSET_BITS bits indicate the first offset of the first page
  *   that was errored or zeroed or, if no errors/zeroes, the first ignored
  *   checksum
  */
@@ -8527,11 +8536,6 @@ buffer_readv_encode_error(PgAioResult *result,
 	uint8		zeroed_or_error_count =
 		error_count > 0 ? error_count : zeroed_count;
 	uint8		first_off;
-
-	StaticAssertDecl(PG_IOV_MAX <= 1 << READV_COUNT_BITS,
-					 "PG_IOV_MAX is bigger than reserved space for error data");
-	StaticAssertDecl((1 + 1 + 3 * READV_COUNT_BITS) <= PGAIO_RESULT_ERROR_BITS,
-					 "PGAIO_RESULT_ERROR_BITS is insufficient for buffer_readv");
 
 	/*
 	 * We only have space to encode one offset - but luckily that's good
@@ -8562,7 +8566,7 @@ buffer_readv_encode_error(PgAioResult *result,
 	shift += READV_COUNT_BITS;
 
 	result->error_data |= ((uint32) first_off) << shift;
-	shift += READV_COUNT_BITS;
+	shift += READV_OFFSET_BITS;
 
 	result->id = is_temp ? PGAIO_HCB_LOCAL_BUFFER_READV :
 		PGAIO_HCB_SHARED_BUFFER_READV;
@@ -8596,10 +8600,12 @@ buffer_readv_encode_error(PgAioResult *result,
 		Assert(first_off == first_off_2);
 	}
 #endif
+}
 
 #undef READV_COUNT_BITS
 #undef READV_COUNT_MASK
-}
+#undef READV_OFFSET_BITS
+#undef READV_OFFSET_MASK
 
 /*
  * Helper for AIO readv completion callbacks, supporting both shared and temp

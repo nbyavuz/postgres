@@ -93,9 +93,9 @@ typedef enum PgAioResultStatus
  * fit it into one 8 byte value, restricting the space for per-callback error
  * data to PGAIO_RESULT_ERROR_BITS.
  */
-#define PGAIO_RESULT_ID_BITS 6
+#define PGAIO_RESULT_ID_BITS 4
 #define PGAIO_RESULT_STATUS_BITS 3
-#define PGAIO_RESULT_ERROR_BITS 23
+#define PGAIO_RESULT_ERROR_BITS 25
 typedef struct PgAioResult
 {
 	/*
