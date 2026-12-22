@@ -47,6 +47,7 @@ foreach my $method (@methods)
 
 	$node->start();
 	test_io_method($method, $node);
+	test_max_read_errors($node) if $method eq 'sync';
 	$node->stop();
 }
 
@@ -1204,6 +1205,58 @@ DROP TABLE tbl_normal;
 	$psql_a->{stderr} = '';
 
 	$psql_a->quit();
+}
+
+# Check both counts in the AIO result when every page fails verification.
+sub test_max_read_errors
+{
+	my ($node) = @_;
+	my $max_combine = $node->safe_psql('postgres',
+		q{SELECT max_val FROM pg_settings WHERE name = 'io_max_combine_limit'}
+	);
+	my $segsize = $node->safe_psql('postgres',
+		q{SELECT setting FROM pg_settings WHERE name = 'segment_size'});
+
+  SKIP:
+	{
+		skip 'need a single read of 128 blocks', 6
+		  if $max_combine < 128 || $segsize < 128;
+
+		$node->append_conf('postgresql.conf', 'io_max_combine_limit=128');
+		$node->restart();
+		my $psql = $node->background_psql('postgres', on_error_stop => 0);
+		$psql->query_safe(
+			q{
+CREATE TABLE tbl_bad_checksums(i int) WITH (autovacuum_enabled = false);
+SELECT grow_rel('tbl_bad_checksums', 128);
+SELECT modify_rel_block('tbl_bad_checksums', i, corrupt_checksum => true)
+FROM generate_series(0, 127) i;
+});
+
+		for my $nblocks (127, 128)
+		{
+			my $last = $nblocks - 1;
+			psql_like(
+				'sync',
+				$psql,
+				"report $nblocks invalid pages",
+				qq{SELECT read_rel_block_ll('tbl_bad_checksums', 0, $nblocks)},
+				qr/^$/,
+				qr/ERROR:  $nblocks invalid pages among blocks 0\.\.$last .*\nDETAIL:  Block 0 held the first invalid page\./
+			);
+		}
+
+		$psql->query_safe('SET ignore_checksum_failure = on');
+		psql_like(
+			'sync',
+			$psql,
+			'report 128 ignored checksum failures',
+			q{SELECT read_rel_block_ll('tbl_bad_checksums', 0, 128)},
+			qr/^$/,
+			qr/WARNING:  ignoring 128 checksum failures among blocks 0\.\.127 .*\nDETAIL:  Block 0 held the first ignored page\./
+		);
+		$psql->quit();
+	}
 }
 
 # Verify checksum handling when creating database from a database with an
