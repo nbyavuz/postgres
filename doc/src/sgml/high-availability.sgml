@@ -652,6 +652,12 @@ protocol to make nodes agree on a serializable transactional order.
    </para>
 
    <para>
+    A standby can also use a replication connection solely to report replay
+    progress while it reads WAL from the archive and <filename>pg_wal</filename>.
+    See <xref linkend="feedback-only-replication"/>.
+   </para>
+
+   <para>
     Standby mode is exited and the server switches to normal operation
     when <command>pg_ctl promote</command> is run, or
     <function>pg_promote()</function> is called. Before failover,
@@ -673,7 +679,7 @@ protocol to make nodes agree on a serializable transactional order.
    </para>
 
    <para>
-    If you want to use streaming replication, set up authentication on the
+    For streaming replication or a feedback-only connection, set up authentication on the
     primary server to allow replication connections from the standby
     server(s); that is, create a role and provide a suitable entry or
     entries in <filename>pg_hba.conf</filename> with the database field set to
@@ -714,7 +720,7 @@ protocol to make nodes agree on a serializable transactional order.
    </note>
 
    <para>
-     If you want to use streaming replication, fill in
+     For streaming replication or a feedback-only connection, fill in
      <xref linkend="guc-primary-conninfo"/> with a libpq connection string, including
      the host name (or IP address) and any additional details needed to
      connect to the primary server. If the primary needs a password for
@@ -751,11 +757,91 @@ archive_cleanup_command = 'pg_archivecleanup /path/to/archive "%r"'
    </para>
 
    <para>
-    You can have any number of standby servers, but if you use streaming
-    replication, make sure you set <varname>max_wal_senders</varname> high enough in
-    the primary to allow them to be connected simultaneously.
+    Set <varname>max_wal_senders</varname> high enough on the primary to allow
+    all streaming and feedback-only standbys to connect simultaneously.
    </para>
 
+  </sect2>
+
+  <sect2 id="feedback-only-replication">
+   <title>Feedback for File-Based Log Shipping</title>
+
+   <indexterm>
+    <primary>replication</primary>
+    <secondary>feedback-only connections</secondary>
+   </indexterm>
+
+   <para>
+    With file-based log shipping, the primary normally has no way to tell
+    how far a standby has replayed WAL.  A feedback-only connection lets
+    the standby advance a physical replication slot on the primary as it
+    replays WAL.  It can also protect rows needed by standby queries and
+    logical decoding with <xref linkend="guc-hot-standby-feedback"/>.
+   </para>
+
+   <para>
+    Set up file-based log shipping as described in
+    <xref linkend="standby-server-setup"/>.  Allow the standby to connect as
+    described in <xref linkend="streaming-replication-authentication"/>.
+    On the primary, create a dedicated physical replication slot that reserves
+    WAL immediately:
+<programlisting>
+SELECT pg_create_physical_replication_slot('archive_standby', true);
+</programlisting>
+    On the standby, configure the connection, slot, and WAL source before
+    starting the server.  For example:
+<programlisting>
+wal_receiver_mode = feedback_only
+primary_conninfo = 'host=primary.example.com user=replicator'
+primary_slot_name = 'archive_standby'
+restore_command = 'cp "/path/to/archive/%f" "%p"'
+hot_standby_feedback = on
+</programlisting>
+    Leave <xref linkend="guc-hot-standby"/> enabled.  The WAL receiver
+    connects once hot standby is active and keeps reporting even while
+    replay is paused or waiting for another segment.  A failed connection
+    does not interrupt recovery.  See <xref linkend="guc-wal-receiver-mode"/>
+    for the connection requirements.
+   </para>
+
+   <para>
+    Check <structfield>replay_lsn</structfield> and
+    <structfield>reply_time</structfield> in
+    <link linkend="monitoring-pg-stat-replication-view"><structname>pg_stat_replication</structname></link>
+    on the primary.  A recent reply with an unchanged replay position can
+    mean that the standby is waiting for WAL.  Check the archive and the
+    standby's recovery progress.  A feedback-only connection cannot fetch a
+    missing segment or timeline history file.  Make sure the files needed
+    for recovery remain available independently of the physical slot.
+   </para>
+
+   <para>
+    The slot advances only as far as completed replay.  Slow archive delivery,
+    a replay delay, or a lost feedback connection can therefore increase WAL
+    retention on the primary.  A disconnected slot can also retain old row
+    versions.  Monitor <link linkend="view-pg-replication-slots"><structname>pg_replication_slots</structname></link>
+    and drop slots that are no longer needed.
+   </para>
+
+   <para>
+    Use <xref linkend="guc-max-slot-wal-keep-size"/> to limit the amount of
+    WAL that replication slots can retain at checkpoint time.  If the primary
+    removes WAL that the slot needs, it invalidates the slot.  The standby
+    continues replaying available WAL.  The receiver retries the connection
+    but cannot repair or recreate the slot.  For the effects on logical
+    failover slots, see
+    <xref linkend="logicaldecoding-replication-slots-synchronization"/>.
+   </para>
+
+   <caution>
+    <para>
+     A feedback-only standby cannot satisfy synchronous commits.  On
+     promotion, changes in WAL that has not yet reached the archive or the
+     standby's <filename>pg_wal</filename> can be lost.  As with other
+     file-based log shipping, <xref linkend="guc-archive-timeout"/> can
+     reduce the wait for a partially filled segment to be archived.
+    </para>
+   </caution>
   </sect2>
 
   <sect2 id="streaming-replication">
@@ -805,9 +891,9 @@ archive_cleanup_command = 'pg_archivecleanup /path/to/archive "%r"'
 
    <para>
     To use streaming replication, set up a file-based log-shipping standby
-    server as described in <xref linkend="warm-standby"/>. The step that
-    turns a file-based log-shipping standby into streaming replication
-    standby is setting the <varname>primary_conninfo</varname> setting
+    server as described in <xref linkend="warm-standby"/>. Leave
+    <xref linkend="guc-wal-receiver-mode"/> at its default of
+    <literal>normal</literal> and set <varname>primary_conninfo</varname>
     to point to the primary server. Set
     <xref linkend="guc-listen-addresses"/> and authentication options
     (see <filename>pg_hba.conf</filename>) on the primary so that the standby server

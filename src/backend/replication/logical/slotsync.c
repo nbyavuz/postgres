@@ -344,6 +344,16 @@ update_local_synced_slot(RemoteSlot *remote_slot, Oid remote_dbid)
 			slot->data.restart_lsn = remote_slot->restart_lsn;
 			slot->data.confirmed_flush = remote_slot->confirmed_lsn;
 			slot->data.catalog_xmin = remote_slot->catalog_xmin;
+
+			/*
+			 * A previous local decode might have been interrupted before
+			 * confirming its candidates.  They no longer apply to the copied
+			 * state and could move the slot backwards on the next decode.
+			 */
+			slot->candidate_catalog_xmin = InvalidTransactionId;
+			slot->candidate_xmin_lsn = InvalidXLogRecPtr;
+			slot->candidate_restart_lsn = InvalidXLogRecPtr;
+			slot->candidate_restart_valid = InvalidXLogRecPtr;
 			SpinLockRelease(&slot->mutex);
 
 			updated_xmin_or_lsn = true;
@@ -451,8 +461,12 @@ update_local_synced_slot(RemoteSlot *remote_slot, Oid remote_dbid)
 	 */
 	if (updated_xmin_or_lsn)
 	{
+		/*
+		 * Local decoding can leave catalog_xmin behind the remote slot's.
+		 * Feedback must protect the rows needed by the copy we just saved.
+		 */
 		SpinLockAcquire(&slot->mutex);
-		slot->effective_catalog_xmin = remote_slot->catalog_xmin;
+		slot->effective_catalog_xmin = slot->data.catalog_xmin;
 		SpinLockRelease(&slot->mutex);
 
 		ReplicationSlotsComputeRequiredXmin(false);
