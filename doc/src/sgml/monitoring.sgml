@@ -1912,6 +1912,10 @@ description | Waiting for a newly initialized WAL file to reach durable storage
    The <structname>pg_stat_wal_receiver</structname> view will contain only
    one row, showing statistics about the WAL receiver from that receiver's
    connected server.
+   For a feedback-only connection, the WAL positions, timeline numbers and
+   <structfield>latest_end_time</structfield> are <literal>NULL</literal>.
+   The message timestamps reflect keepalives received from the upstream
+   server.
   </para>
 
   <table id="pg-stat-wal-receiver-view" xreflabel="pg_stat_wal_receiver">
@@ -1972,6 +1976,13 @@ description | Waiting for a newly initialized WAL file to reach durable storage
         <listitem>
          <para>
           <literal>streaming</literal>: WAL receiver is streaming WAL data.
+         </para>
+        </listitem>
+        <listitem>
+         <para>
+          <literal>feedback</literal>: WAL receiver is reporting replay
+          progress without receiving WAL.  See
+          <link linkend="protocol-replication-start-feedback"><literal>START_FEEDBACK</literal></link>.
          </para>
         </listitem>
         <listitem>

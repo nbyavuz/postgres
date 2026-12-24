@@ -15,6 +15,10 @@
  * WalRcv->flushedUpto variable in shared memory, to inform the startup
  * process of how far it can proceed with XLOG replay.
  *
+ * For START_FEEDBACK, the startup process obtains WAL independently.  The
+ * receiver reports completed replay and hot standby feedback, and accepts
+ * only keepalives from the sender.  It never opens a WAL file.
+ *
  * A WAL receiver cannot directly load GUC parameters used when establishing
  * its connection to the primary. Instead it relies on parameter values
  * that are passed down by the startup process when streaming is requested.
@@ -30,7 +34,8 @@
  * a new one.
  *
  * Normal termination is by SIGTERM, which instructs the walreceiver to
- * ereport(FATAL). Emergency termination is by SIGQUIT; like any postmaster
+ * ereport(FATAL) or, during feedback, to exit its main loop.
+ * Emergency termination is by SIGQUIT; like any postmaster
  * child process, the walreceiver will simply abort and exit on SIGQUIT. A
  * close of the connection and a FATAL error are treated not as a crash but as
  * normal operation.
@@ -137,6 +142,13 @@ static StringInfoData reply_message;
 /* Prototypes for private functions */
 static void WalRcvFetchTimeLineHistoryFiles(TimeLineID first, TimeLineID last);
 static void WalRcvWaitForStartPosition(XLogRecPtr *startpoint, TimeLineID *startpointTLI);
+static void WalRcvFeedbackLoop(char *slotname, TimeLineID tli);
+static int	WalRcvWaitForData(pgsocket wait_fd);
+static bool WalRcvCheckTimeout(TimestampTz now);
+static bool WalRcvProcessKeepalive(char *buf, Size len);
+static void WalRcvSendStatus(XLogRecPtr writePtr, XLogRecPtr flushPtr,
+							 XLogRecPtr applyPtr, bool requestReply);
+static bool WalRcvSendHorizons(void);
 static void WalRcvDie(int code, Datum arg);
 static void XLogWalRcvProcessMsg(unsigned char type, char *buf, Size len,
 								 TimeLineID tli);
@@ -158,6 +170,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	char	   *tmp_conninfo;
 	char		slotname[NAMEDATALEN];
 	bool		is_temp_slot;
+	bool		feedback_only;
 	bool		temp_slot_created = false;
 	XLogRecPtr	startpoint;
 	TimeLineID	startpointTLI;
@@ -212,6 +225,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 		case WALRCV_CONNECTING:
 		case WALRCV_WAITING:
 		case WALRCV_STREAMING:
+		case WALRCV_FEEDBACK:
 		case WALRCV_RESTARTING:
 		default:
 			/* Shouldn't happen */
@@ -222,7 +236,8 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	walrcv->pid = MyProcPid;
 	walrcv->walRcvState = WALRCV_CONNECTING;
 
-	/* Fetch information required to start streaming */
+	/* Fetch information required to connect */
+	feedback_only = walrcv->feedback_only;
 	walrcv->ready_to_display = false;
 	strlcpy(conninfo, walrcv->conninfo, MAXCONNINFO);
 	strlcpy(slotname, walrcv->slotname, NAMEDATALEN);
@@ -235,11 +250,13 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	 * RequestXLogStreaming messed up.
 	 */
 	Assert(!is_temp_slot || (slotname[0] == '\0'));
+	Assert(!feedback_only || slotname[0] != '\0');
 
-	/* Initialise to a sanish value */
-	now = GetCurrentTimestamp();
-	walrcv->lastMsgSendTime =
-		walrcv->lastMsgReceiptTime = walrcv->latestWalEndTime = now;
+	/* In feedback mode, wait for a keepalive to supply message times. */
+	now = feedback_only ? 0 : GetCurrentTimestamp();
+	walrcv->lastMsgSendTime = walrcv->lastMsgReceiptTime = now;
+	if (!feedback_only)
+		walrcv->latestWalEndTime = now;
 
 	/* Report our proc number so that others can wake us up */
 	walrcv->procno = MyProcNumber;
@@ -247,7 +264,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	SpinLockRelease(&walrcv->mutex);
 
 	/* Arrange to clean up at walreceiver exit */
-	on_shmem_exit(WalRcvDie, PointerGetDatum(&startpointTLI));
+	on_shmem_exit(WalRcvDie, PointerGetDatum(feedback_only ? NULL : &startpointTLI));
 
 	/* Properly accept or ignore signals the postmaster might send us */
 	pqsignal(SIGHUP, SignalHandlerForConfigReload); /* set flag to read config
@@ -282,12 +299,19 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	walrcv->ready_to_display = true;
 	SpinLockRelease(&walrcv->mutex);
 
-	/* Establish the connection to the primary for XLOG streaming */
+	if (feedback_only && (wal_receiver_status_interval <= 0 ||
+						  !HotStandbyActive() || PromoteIsTriggered()))
+		proc_exit(0);
+
+	/* Establish the connection to the primary */
 	appname = cluster_name[0] ? cluster_name : "walreceiver";
 	wrconn = walrcv_connect(conninfo, true, false, false, appname, &err);
 	if (!wrconn)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 feedback_only ?
+				 errmsg("feedback-only WAL receiver \"%s\" could not connect to the primary server: %s",
+						appname, err) :
 				 errmsg("streaming replication receiver \"%s\" could not connect to the primary server: %s",
 						appname, err)));
 
@@ -341,6 +365,13 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 		}
 		pfree(primary_sysid);
 
+		if (feedback_only)
+		{
+			startpoint = GetXLogReplayRecPtr(&startpointTLI);
+			if (!XLogRecPtrIsValid(startpoint) || PromoteIsTriggered())
+				proc_exit(0);
+		}
+
 		/*
 		 * Confirm that the current timeline of the primary is the same or
 		 * ahead of ours.
@@ -350,6 +381,12 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 					 errmsg("highest timeline %u of the primary is behind recovery timeline %u",
 							primaryTLI, startpointTLI)));
+
+		if (feedback_only)
+		{
+			WalRcvFeedbackLoop(slotname, startpointTLI);
+			proc_exit(0);
+		}
 
 		/*
 		 * If our requested startpoint is ahead of the upstream server's
@@ -470,6 +507,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 		options.startpoint = startpoint;
 		options.slotname = slotname[0] != '\0' ? slotname : NULL;
 		options.proto.physical.startpointTLI = startpointTLI;
+		options.proto.physical.feedback_only = false;
 		if (walrcv_startstreaming(wrconn, &options))
 		{
 			if (first_stream)
@@ -513,8 +551,6 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 				bool		endofwal = false;
 				pgsocket	wait_fd = PGINVALID_SOCKET;
 				int			rc;
-				TimestampTz nextWakeup;
-				long		nap;
 
 				/*
 				 * Exit walreceiver if we're not in recovery. This should not
@@ -594,33 +630,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 				if (endofwal)
 					break;
 
-				/* Find the soonest wakeup time, to limit our nap. */
-				nextWakeup = TIMESTAMP_INFINITY;
-				for (int i = 0; i < NUM_WALRCV_WAKEUPS; ++i)
-					nextWakeup = Min(wakeup[i], nextWakeup);
-
-				/* Calculate the nap time, clamping as necessary. */
-				now = GetCurrentTimestamp();
-				nap = TimestampDifferenceMilliseconds(now, nextWakeup);
-
-				/*
-				 * Ideally we would reuse a WaitEventSet object repeatedly
-				 * here to avoid the overheads of WaitLatchOrSocket on epoll
-				 * systems, but we can't be sure that libpq (or any other
-				 * walreceiver implementation) has the same socket (even if
-				 * the fd is the same number, it may have been closed and
-				 * reopened since the last time).  In future, if there is a
-				 * function for removing sockets from WaitEventSet, then we
-				 * could add and remove just the socket each time, potentially
-				 * avoiding some system calls.
-				 */
-				Assert(wait_fd != PGINVALID_SOCKET);
-				rc = WaitLatchOrSocket(MyLatch,
-									   WL_EXIT_ON_PM_DEATH | WL_SOCKET_READABLE |
-									   WL_TIMEOUT | WL_LATCH_SET,
-									   wait_fd,
-									   nap,
-									   WAIT_EVENT_WAL_RECEIVER_MAIN);
+				rc = WalRcvWaitForData(wait_fd);
 				if (rc & WL_LATCH_SET)
 				{
 					ResetLatch(MyLatch);
@@ -650,7 +660,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 					 * the primary anyway, to report any progress in applying
 					 * WAL.
 					 */
-					bool		requestReply = false;
+					bool		requestReply;
 
 					/*
 					 * Report pending statistics to the cumulative stats
@@ -662,26 +672,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 					 */
 					pgstat_report_wal(false);
 
-					/*
-					 * Check if time since last receive from primary has
-					 * reached the configured limit.
-					 */
-					now = GetCurrentTimestamp();
-					if (now >= wakeup[WALRCV_WAKEUP_TERMINATE])
-						ereport(ERROR,
-								(errcode(ERRCODE_CONNECTION_FAILURE),
-								 errmsg("terminating walreceiver due to timeout")));
-
-					/*
-					 * If we didn't receive anything new for half of receiver
-					 * replication timeout, then ping the server.
-					 */
-					if (now >= wakeup[WALRCV_WAKEUP_PING])
-					{
-						requestReply = true;
-						wakeup[WALRCV_WAKEUP_PING] = TIMESTAMP_INFINITY;
-					}
-
+					requestReply = WalRcvCheckTimeout(GetCurrentTimestamp());
 					XLogWalRcvSendReply(requestReply, requestReply, false);
 					XLogWalRcvSendHSFeedback(false);
 				}
@@ -736,6 +727,163 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 		WalRcvWaitForStartPosition(&startpoint, &startpointTLI);
 	}
 	/* not reached */
+}
+
+/*
+ * Report replay on one timeline.  Keep this separate from the WAL receive
+ * loop: the only data the sender may send us is a keepalive, and we never
+ * write or flush WAL or fetch timeline history files.
+ */
+static void
+WalRcvFeedbackLoop(char *slotname, TimeLineID tli)
+{
+	WalRcvStreamOptions options = {0};
+	bool		force = true;
+
+	options.slotname = slotname;
+	options.proto.physical.startpointTLI = tli;
+	options.proto.physical.feedback_only = true;
+	if (!walrcv_startstreaming(wrconn, &options))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("upstream server did not enter COPY mode for %s",
+						"START_FEEDBACK")));
+
+	/* The connection is now nonblocking.  Exit normally on a stop request. */
+	pqsignal(SIGTERM, SignalHandlerForShutdownRequest);
+	SpinLockAcquire(&WalRcv->mutex);
+	if (WalRcv->walRcvState == WALRCV_STOPPING)
+	{
+		SpinLockRelease(&WalRcv->mutex);
+		return;
+	}
+	Assert(WalRcv->walRcvState == WALRCV_CONNECTING);
+	WalRcv->walRcvState = WALRCV_FEEDBACK;
+	SpinLockRelease(&WalRcv->mutex);
+	set_ps_display("feedback");
+
+	/* Both parts of a report use the status update timer. */
+	wakeup[WALRCV_WAKEUP_HSFEEDBACK] = TIMESTAMP_INFINITY;
+	for (;;)
+	{
+		char	   *buf;
+		int			len;
+		pgsocket	wait_fd = PGINVALID_SOCKET;
+		TimestampTz now;
+		bool		requestReply;
+
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		if (ConfigReloadPending)
+		{
+			ConfigReloadPending = false;
+			ProcessConfigFile(PGC_SIGHUP);
+			force = true;
+		}
+		if (ShutdownRequestPending || wal_receiver_status_interval <= 0 ||
+			!RecoveryInProgress() || PromoteIsTriggered())
+			return;
+
+		len = walrcv_receive(wrconn, &buf, &wait_fd);
+		if (len < 0)
+			return;
+		now = GetCurrentTimestamp();
+		if (force || len > 0)
+		{
+			WalRcvComputeNextWakeup(WALRCV_WAKEUP_TERMINATE, now);
+			WalRcvComputeNextWakeup(WALRCV_WAKEUP_PING, now);
+		}
+		if (len > 0)
+		{
+			if (buf[0] != PqReplMsg_Keepalive)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROTOCOL_VIOLATION),
+						 errmsg("unexpected message type \"%c\" during %s",
+								buf[0], "START_FEEDBACK")));
+			if (WalRcvProcessKeepalive(buf + 1, len - 1))
+				force = true;
+		}
+
+		requestReply = WalRcvCheckTimeout(now);
+		if (force || requestReply || now >= wakeup[WALRCV_WAKEUP_REPLY])
+		{
+			TimeLineID	replayTLI;
+			XLogRecPtr	replayPtr;
+
+			/*
+			 * Sample completed replay before the horizons, then send the
+			 * horizons first.  The sender installs them before advancing the
+			 * physical slot (see ConfirmFeedback).  Even with feedback off,
+			 * every report needs an explicit pair of invalid XIDs.
+			 */
+			replayPtr = GetXLogReplayRecPtr(&replayTLI);
+			if (replayTLI != tli || !XLogRecPtrIsValid(replayPtr))
+				return;
+
+			(void) WalRcvSendHorizons();
+
+			/*
+			 * If the timeline changed while collecting the horizons, discard
+			 * the incomplete pair.  Keep the original replay position even if
+			 * replay has advanced further on the same timeline.
+			 */
+			(void) GetXLogReplayRecPtr(&replayTLI);
+			if (replayTLI != tli || ShutdownRequestPending || PromoteIsTriggered())
+				return;
+
+			WalRcvSendStatus(InvalidXLogRecPtr, InvalidXLogRecPtr, replayPtr,
+							 requestReply);
+			WalRcvComputeNextWakeup(WALRCV_WAKEUP_REPLY, now);
+			force = false;
+		}
+
+		if (len == 0)
+			(void) WalRcvWaitForData(wait_fd);
+	}
+}
+
+/* Wait for input, a latch event or the next scheduled wakeup. */
+static int
+WalRcvWaitForData(pgsocket wait_fd)
+{
+	TimestampTz nextWakeup = TIMESTAMP_INFINITY;
+	long		nap;
+
+	for (int i = 0; i < NUM_WALRCV_WAKEUPS; ++i)
+		nextWakeup = Min(wakeup[i], nextWakeup);
+	nap = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), nextWakeup);
+
+	/*
+	 * Ideally we would reuse a WaitEventSet object repeatedly here to avoid
+	 * the overheads of WaitLatchOrSocket on epoll systems, but we can't be
+	 * sure that libpq (or any other walreceiver implementation) has the same
+	 * socket (even if the fd is the same number, it may have been closed and
+	 * reopened since the last time).  In future, if there is a function for
+	 * removing sockets from WaitEventSet, then we could add and remove just
+	 * the socket each time, potentially avoiding some system calls.
+	 */
+	Assert(wait_fd != PGINVALID_SOCKET);
+	return WaitLatchOrSocket(MyLatch,
+							 WL_EXIT_ON_PM_DEATH | WL_SOCKET_READABLE |
+							 WL_TIMEOUT | WL_LATCH_SET,
+							 wait_fd, nap, WAIT_EVENT_WAL_RECEIVER_MAIN);
+}
+
+/* Check the receive timeout and return true if it's time to ping the sender. */
+static bool
+WalRcvCheckTimeout(TimestampTz now)
+{
+	if (now >= wakeup[WALRCV_WAKEUP_TERMINATE])
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("terminating walreceiver due to timeout")));
+
+	if (now >= wakeup[WALRCV_WAKEUP_PING])
+	{
+		wakeup[WALRCV_WAKEUP_PING] = TIMESTAMP_INFINITY;
+		return true;
+	}
+	return false;
 }
 
 /*
@@ -883,14 +1031,26 @@ WalRcvDie(int code, Datum arg)
 	WalRcvData *walrcv = WalRcv;
 	TimeLineID *startpointTLI_p = (TimeLineID *) DatumGetPointer(arg);
 
-	Assert(*startpointTLI_p != 0);
-
-	/* Ensure that all WAL records received are flushed to disk */
-	XLogWalRcvFlush(true, *startpointTLI_p);
+	if (startpointTLI_p != NULL)
+	{
+		/* Ensure that all WAL records received are flushed to disk. */
+		Assert(*startpointTLI_p != 0);
+		XLogWalRcvFlush(true, *startpointTLI_p);
+	}
+	else if (wrconn != NULL)
+	{
+		/*
+		 * End feedback before advertising STOPPED.  Disconnect sends
+		 * Terminate without waiting for a COPY handshake with the upstream.
+		 */
+		walrcv_disconnect(wrconn);
+		wrconn = NULL;
+	}
 
 	/* Mark ourselves inactive in shared memory */
 	SpinLockAcquire(&walrcv->mutex);
 	Assert(walrcv->walRcvState == WALRCV_STREAMING ||
+		   walrcv->walRcvState == WALRCV_FEEDBACK ||
 		   walrcv->walRcvState == WALRCV_CONNECTING ||
 		   walrcv->walRcvState == WALRCV_RESTARTING ||
 		   walrcv->walRcvState == WALRCV_STARTING ||
@@ -923,7 +1083,6 @@ XLogWalRcvProcessMsg(unsigned char type, char *buf, Size len, TimeLineID tli)
 	XLogRecPtr	dataStart;
 	XLogRecPtr	walEnd;
 	TimestampTz sendTime;
-	bool		replyRequested;
 
 	switch (type)
 	{
@@ -952,36 +1111,37 @@ XLogWalRcvProcessMsg(unsigned char type, char *buf, Size len, TimeLineID tli)
 				break;
 			}
 		case PqReplMsg_Keepalive:
-			{
-				StringInfoData incoming_message;
-
-				hdrlen = sizeof(int64) + sizeof(int64) + sizeof(char);
-				if (len != hdrlen)
-					ereport(ERROR,
-							(errcode(ERRCODE_PROTOCOL_VIOLATION),
-							 errmsg_internal("invalid keepalive message received from primary")));
-
-				/* initialize a StringInfo with the given buffer */
-				initReadOnlyStringInfo(&incoming_message, buf, hdrlen);
-
-				/* read the fields */
-				walEnd = pq_getmsgint64(&incoming_message);
-				sendTime = pq_getmsgint64(&incoming_message);
-				replyRequested = pq_getmsgbyte(&incoming_message);
-
-				ProcessWalSndrMessage(walEnd, sendTime);
-
-				/* If the primary requested a reply, send one immediately */
-				if (replyRequested)
-					XLogWalRcvSendReply(true, false, false);
-				break;
-			}
+			if (WalRcvProcessKeepalive(buf, len))
+				XLogWalRcvSendReply(true, false, false);
+			break;
 		default:
 			ereport(ERROR,
 					(errcode(ERRCODE_PROTOCOL_VIOLATION),
 					 errmsg_internal("invalid replication message type %d",
 									 type)));
 	}
+}
+
+/* Process a keepalive and return whether the sender requested a reply. */
+static bool
+WalRcvProcessKeepalive(char *buf, Size len)
+{
+	StringInfoData incoming_message;
+	XLogRecPtr	walEnd;
+	TimestampTz sendTime;
+	bool		replyRequested;
+
+	if (len != sizeof(int64) + sizeof(int64) + sizeof(char))
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg_internal("invalid keepalive message received from primary")));
+
+	initReadOnlyStringInfo(&incoming_message, buf, len);
+	walEnd = pq_getmsgint64(&incoming_message);
+	sendTime = pq_getmsgint64(&incoming_message);
+	replyRequested = pq_getmsgbyte(&incoming_message);
+	ProcessWalSndrMessage(walEnd, sendTime);
+	return replyRequested;
 }
 
 /*
@@ -1257,6 +1417,14 @@ XLogWalRcvSendReply(bool force, bool requestReply, bool checkApply)
 	applyPtr = XLogRecPtrIsValid(latestApplyPtr) ?
 		latestApplyPtr : GetXLogReplayRecPtr(NULL);
 
+	WalRcvSendStatus(writePtr, flushPtr, applyPtr, requestReply);
+}
+
+/* Send exactly the positions sampled by the caller. */
+static void
+WalRcvSendStatus(XLogRecPtr writePtr, XLogRecPtr flushPtr, XLogRecPtr applyPtr,
+				 bool requestReply)
+{
 	resetStringInfo(&reply_message);
 	pq_sendbyte(&reply_message, PqReplMsg_StandbyStatusUpdate);
 	pq_sendint64(&reply_message, writePtr);
@@ -1289,12 +1457,6 @@ static void
 XLogWalRcvSendHSFeedback(bool immed)
 {
 	TimestampTz now;
-	FullTransactionId nextFullXid;
-	TransactionId nextXid;
-	uint32		xmin_epoch,
-				catalog_xmin_epoch;
-	TransactionId xmin,
-				catalog_xmin;
 
 	/* initially true so we always send at least one feedback message */
 	static bool primary_has_standby_xmin = true;
@@ -1329,6 +1491,20 @@ XLogWalRcvSendHSFeedback(bool immed)
 	 */
 	if (!HotStandbyActive())
 		return;
+
+	primary_has_standby_xmin = WalRcvSendHorizons();
+}
+
+/* Send current hot standby feedback and return whether it set an xmin. */
+static bool
+WalRcvSendHorizons(void)
+{
+	FullTransactionId nextFullXid;
+	TransactionId nextXid;
+	uint32		xmin_epoch,
+				catalog_xmin_epoch;
+	TransactionId xmin,
+				catalog_xmin;
 
 	/*
 	 * Make the expensive call to get the oldest xmin once we are certain
@@ -1369,10 +1545,7 @@ XLogWalRcvSendHSFeedback(bool immed)
 	pq_sendint32(&reply_message, catalog_xmin);
 	pq_sendint32(&reply_message, catalog_xmin_epoch);
 	walrcv_send(wrconn, reply_message.data, reply_message.len);
-	if (TransactionIdIsValid(xmin) || TransactionIdIsValid(catalog_xmin))
-		primary_has_standby_xmin = true;
-	else
-		primary_has_standby_xmin = false;
+	return TransactionIdIsValid(xmin) || TransactionIdIsValid(catalog_xmin);
 }
 
 /*
@@ -1389,9 +1562,12 @@ ProcessWalSndrMessage(XLogRecPtr walEnd, TimestampTz sendTime)
 
 	/* Update shared-memory status */
 	SpinLockAcquire(&walrcv->mutex);
-	if (walrcv->latestWalEnd < walEnd)
-		walrcv->latestWalEndTime = sendTime;
-	walrcv->latestWalEnd = walEnd;
+	if (!walrcv->feedback_only)
+	{
+		if (walrcv->latestWalEnd < walEnd)
+			walrcv->latestWalEndTime = sendTime;
+		walrcv->latestWalEnd = walEnd;
+	}
 	walrcv->lastMsgSendTime = sendTime;
 	walrcv->lastMsgReceiptTime = lastMsgReceiptTime;
 	SpinLockRelease(&walrcv->mutex);
@@ -1477,12 +1653,15 @@ WalRcvComputeNextWakeup(WalRcvWakeupReason reason, TimestampTz now)
 void
 WalRcvRequestApplyReply(void)
 {
-	ProcNumber	procno;
+	ProcNumber	procno = INVALID_PROC_NUMBER;
 
-	WalRcv->apply_reply_requested = true;
-	/* fetching the proc number is probably atomic, but don't rely on it */
+	/* Feedback-only connections cannot acknowledge synchronous commits. */
 	SpinLockAcquire(&WalRcv->mutex);
-	procno = WalRcv->procno;
+	if (!WalRcv->feedback_only)
+	{
+		WalRcv->apply_reply_requested = true;
+		procno = WalRcv->procno;
+	}
 	SpinLockRelease(&WalRcv->mutex);
 	if (procno != INVALID_PROC_NUMBER)
 		SetLatch(&GetPGProcByNumber(procno)->procLatch);
@@ -1505,6 +1684,8 @@ WalRcvGetStateString(WalRcvState state)
 			return "connecting";
 		case WALRCV_STREAMING:
 			return "streaming";
+		case WALRCV_FEEDBACK:
+			return "feedback";
 		case WALRCV_WAITING:
 			return "waiting";
 		case WALRCV_RESTARTING:
@@ -1527,6 +1708,7 @@ pg_stat_get_wal_receiver(PG_FUNCTION_ARGS)
 	bool	   *nulls;
 	int			pid;
 	bool		ready_to_display;
+	bool		feedback_only;
 	WalRcvState state;
 	XLogRecPtr	receive_start_lsn;
 	TimeLineID	receive_start_tli;
@@ -1546,6 +1728,7 @@ pg_stat_get_wal_receiver(PG_FUNCTION_ARGS)
 	SpinLockAcquire(&WalRcv->mutex);
 	pid = (int) WalRcv->pid;
 	ready_to_display = WalRcv->ready_to_display;
+	feedback_only = WalRcv->feedback_only;
 	state = WalRcv->walRcvState;
 	receive_start_lsn = WalRcv->receiveStart;
 	receive_start_tli = WalRcv->receiveStartTLI;
@@ -1629,6 +1812,12 @@ pg_stat_get_wal_receiver(PG_FUNCTION_ARGS)
 			nulls[10] = true;
 		else
 			values[10] = TimestampTzGetDatum(latest_end_time);
+		/* WAL positions, timelines and end time belong to streaming only. */
+		if (feedback_only)
+		{
+			nulls[2] = nulls[3] = nulls[4] = nulls[5] = nulls[6] = true;
+			nulls[9] = nulls[10] = true;
+		}
 		if (*slotname == '\0')
 			nulls[11] = true;
 		else
