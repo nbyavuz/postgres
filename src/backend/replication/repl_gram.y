@@ -64,6 +64,7 @@
 %token K_READ_REPLICATION_SLOT
 %token K_SHOW
 %token K_START_REPLICATION
+%token K_START_FEEDBACK
 %token K_CREATE_REPLICATION_SLOT
 %token K_DROP_REPLICATION_SLOT
 %token K_ALTER_REPLICATION_SLOT
@@ -85,10 +86,10 @@
 %type <node>	base_backup start_replication start_logical_replication
 				create_replication_slot drop_replication_slot
 				alter_replication_slot identify_system read_replication_slot
-				timeline_history show upload_manifest
+				start_feedback timeline_history show upload_manifest
 %type <list>	generic_option_list
 %type <defelt>	generic_option
-%type <uintval>	opt_timeline
+%type <uintval>	timeline opt_timeline
 %type <list>	plugin_options plugin_opt_list
 %type <defelt>	plugin_opt_elem
 %type <node>	plugin_opt_arg
@@ -116,6 +117,7 @@ command:
 			| base_backup
 			| start_replication
 			| start_logical_replication
+			| start_feedback
 			| create_replication_slot
 			| drop_replication_slot
 			| alter_replication_slot
@@ -308,6 +310,19 @@ start_logical_replication:
 					$$ = (Node *) cmd;
 				}
 			;
+
+/* START_FEEDBACK SLOT slot TIMELINE %u */
+start_feedback:
+			K_START_FEEDBACK K_SLOT IDENT timeline
+				{
+					StartFeedbackCmd *cmd = makeNode(StartFeedbackCmd);
+
+					cmd->slotname = $3;
+					cmd->timeline = $4;
+					$$ = (Node *) cmd;
+				}
+			;
+
 /*
  * TIMELINE_HISTORY %u
  */
@@ -355,6 +370,11 @@ opt_slot:
 			;
 
 opt_timeline:
+			timeline
+			| /* EMPTY */				{ $$ = 0; }
+			;
+
+timeline:
 			K_TIMELINE UCONST
 				{
 					if ($2 <= 0)
@@ -363,7 +383,6 @@ opt_timeline:
 								 errmsg("invalid timeline %u", $2)));
 					$$ = $2;
 				}
-				| /* EMPTY */			{ $$ = 0; }
 			;
 
 
@@ -427,6 +446,7 @@ ident_or_keyword:
 			| K_IDENTIFY_SYSTEM				{ $$ = "identify_system"; }
 			| K_SHOW						{ $$ = "show"; }
 			| K_START_REPLICATION			{ $$ = "start_replication"; }
+			| K_START_FEEDBACK				{ $$ = "start_feedback"; }
 			| K_CREATE_REPLICATION_SLOT	{ $$ = "create_replication_slot"; }
 			| K_DROP_REPLICATION_SLOT		{ $$ = "drop_replication_slot"; }
 			| K_ALTER_REPLICATION_SLOT		{ $$ = "alter_replication_slot"; }

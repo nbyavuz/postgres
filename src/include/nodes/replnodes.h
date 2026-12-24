@@ -100,6 +100,18 @@ typedef struct StartReplicationCmd
 
 
 /* ----------------------
+ *		START_FEEDBACK command
+ * ----------------------
+ */
+typedef struct StartFeedbackCmd
+{
+	NodeTag		type;
+	char	   *slotname;
+	TimeLineID	timeline;
+} StartFeedbackCmd;
+
+
+/* ----------------------
  *		READ_REPLICATION_SLOT command
  * ----------------------
  */
