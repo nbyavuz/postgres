@@ -13,10 +13,14 @@ use Test::More;
 use Time::HiRes qw(time);
 
 my $primary = PostgreSQL::Test::Cluster->new('primary');
-$primary->init(allows_streaming => 'logical', extra => ['--wal-segsize=1']);
+$primary->init(
+	allows_streaming => 'logical',
+	has_archiving => 1,
+	extra => ['--wal-segsize=1']);
 $primary->append_conf(
 	'postgresql.conf', qq{
 max_slot_wal_keep_size = 0
+autovacuum = off
 wal_keep_size = 0
 wal_sender_timeout = 0
 synchronous_standby_names = 'feedback_client'
@@ -142,13 +146,16 @@ sub send_message
 
 sub connect_replication
 {
-	my ($node) = @_;
+	my ($node, $logical) = @_;
 	my $user = $node->safe_psql('postgres', 'SELECT current_user');
 	my $sock = $node->raw_connect();
 	binmode $sock;
 	my $params = join("\0",
-		'user', $user, 'replication', 'true',
-		'application_name', 'feedback_client', '', '');
+		'user', $user,
+		'database', 'postgres',
+		'replication', $logical      ? 'database'       : 'true',
+		'application_name', $logical ? 'logical_client' : 'feedback_client',
+		'', '');
 	send_message($sock, '', pack('nn', 3, 0) . $params);
 	receive_message($sock, 'R');    # AuthenticationOk
 	receive_message($sock, 'K');    # BackendKeyData
@@ -191,6 +198,17 @@ sub report_replay
 	my $reply = receive_message($sock, 'd');
 	like($reply, qr/^k\x00{8}.{8}\x00\z/s,
 		"keepalive without WAL after $lsn");
+}
+
+# The test clusters start in epoch zero.
+sub send_horizons
+{
+	my ($sock, $xmin, $catalog_xmin, $epoch, $catalog_epoch) = @_;
+	send_message(
+		$sock, 'd',
+		pack('aN6',
+			'h', 0, 1, $xmin, $epoch // 0,
+			$catalog_xmin, $catalog_epoch // 0));
 }
 
 sub reject_message
@@ -236,6 +254,10 @@ is( $primary->safe_psql(
 	'only replay and reply time are reported');
 is($primary->safe_psql('postgres', $slot_state),
 	$initial, 'status update leaves slot progress and horizons unchanged');
+send_horizons($sock, 0, 0);
+report_replay($sock, $lsn);
+is($primary->safe_psql('postgres', $slot_state),
+	"$lsn||", 'advance the physical slot without hot standby feedback');
 is( $primary->safe_psql(
 		'postgres', q{
 	SELECT count(*) FROM pg_stat_activity
@@ -252,11 +274,108 @@ is( $primary->safe_psql(
 	'f',
 	'CopyDone releases the slot');
 
-# Reuse the same connection after COPY completion and after errors.
+# A slot previously used for streaming may already be ahead of replay.
+my ($older_lsn) = split /\|/, $initial;
+my $xmin = $primary->safe_psql('postgres', 'SELECT pg_current_xact_id()');
+my $catalog_xmin = $xmin - 1;
 start_feedback($sock, $start);
+send_horizons($sock, $xmin, $catalog_xmin);
+report_replay($sock, $older_lsn);
+my $protected = "$lsn|$xmin|$catalog_xmin";
+is($primary->safe_psql('postgres', $slot_state),
+	$protected, 'install both horizons without moving restart_lsn backwards');
+is( $primary->safe_psql(
+		'postgres', q{
+	SELECT replay_lsn FROM pg_stat_replication WHERE state = 'feedback'}),
+	$older_lsn,
+	'show the actual replay position even when the slot is ahead');
+
+# Neither an incomplete pair nor a rejected message may release protection.
+send_horizons($sock, 0, 0);
+finish_copy($sock, 'START_FEEDBACK');
+start_feedback($sock, $start);
+$primary->safe_psql('postgres', 'INSERT INTO test_data VALUES (10)');
+my $later_lsn = $primary->lsn('flush');
+report_replay($sock, $later_lsn);
+is($primary->safe_psql('postgres', $slot_state),
+	$protected,
+	'incomplete feedback does not carry over to the next session');
+send_horizons($sock, 0, 0);
+reject_message($sock, status_update('FFFFFFFF/FFFFFFFF'), qr/is ahead of/);
+
+for my $bad (
+	[ $xmin, $catalog_xmin, 1, 0 ],
+	[ $xmin, $catalog_xmin, 0, 1 ],
+	[ 0, $catalog_xmin ],
+	[ 2, 0 ],
+	[ $xmin, 1 ],
+	[ $xmin + 100000, 0 ],
+	[ 0xFFFFFFFF, 0, 0xFFFFFFFF, 0 ])
+{
+	start_feedback($sock, $start);
+	send_horizons($sock, @$bad);
+	reject_message(
+		$sock,
+		status_update($later_lsn),
+		qr/invalid hot standby feedback horizons/);
+}
+is($primary->safe_psql('postgres', $slot_state),
+	$protected, 'rejected pairs leave the slot and both horizons unchanged');
+
+# Check the first report before another session can save the slot again.
+send_message($sock, 'X', '');
+$sock->close();
+$primary->stop('immediate');
+$primary->start;
+is($primary->safe_psql('postgres', $slot_state),
+	$protected,
+	'the initial horizons are durable before the next checkpoint');
+$sock = connect_replication($primary);
+
+# A standby can need older rows than before, for example if it restarts from
+# an earlier position or a cascading standby connects to it.  VACUUM may have
+# removed them already, so a horizon must not move back past what is still
+# protected.  Here only the logical slot protects older rows, and only those
+# in catalogs.
+my $logical_xmin = $primary->safe_psql(
+	'postgres', q{
+	SELECT catalog_xmin FROM pg_replication_slots
+	WHERE slot_name = 'logical_slot'});
+cmp_ok($logical_xmin, '<', $catalog_xmin,
+	'the logical slot protects older catalog rows');
+start_feedback($sock, $start);
+send_horizons($sock, $xmin, $catalog_xmin);
+report_replay($sock, $older_lsn);
+send_horizons($sock, $logical_xmin - 1, $logical_xmin - 1);
+report_replay($sock, $older_lsn);
+$protected = "$lsn|$xmin|$logical_xmin";
+is($primary->safe_psql('postgres', $slot_state),
+	$protected, 'horizons move back only as far as rows are protected');
+
+# The older horizon must survive a crash even without a checkpoint.
+send_message($sock, 'X', '');
+$sock->close();
+$primary->stop('immediate');
+$primary->start;
+is($primary->safe_psql('postgres', $slot_state),
+	$protected, 'the older horizon is durable before the next checkpoint');
+$sock = connect_replication($primary);
+start_feedback($sock, $start);
+send_horizons($sock, $xmin, 0);
+report_replay($sock, $lsn);
+is($primary->safe_psql('postgres', $slot_state),
+	"$lsn|$xmin|", 'release only the catalog horizon while replay is paused');
+send_horizons($sock, 0, 0);
+report_replay($sock, $lsn);
+is($primary->safe_psql('postgres', $slot_state),
+	"$lsn||", 'disabling feedback releases the remaining horizon');
+
+# Reuse the same connection after COPY completion and after errors.
 reject_message($sock, 'p' . ("\0" x 8), qr/unexpected message type/);
 start_feedback($sock, $start);
-reject_message($sock, 'h' . ("\0" x 24), qr/unexpected message type/);
+send_horizons($sock, 0, 0);
+reject_message($sock, 'h' . ("\0" x 24),
+	qr/expected a standby status update/);
 start_feedback($sock, $start);
 reject_message($sock, status_update($lsn) . 'x', qr/invalid message format/);
 start_feedback($sock, $start);
@@ -268,10 +387,13 @@ reject_message($sock, status_update('0/0'), qr/is not on timeline 1/);
 start_feedback($sock, $start);
 reject_message($sock, status_update('FFFFFFFF/FFFFFFFF'), qr/is ahead of/);
 
-# A cascading server may have received WAL that it has not replayed.
+# A standby reading the archive can overtake a cascading server.  The slot
+# must still advance, but only as far as the cascading server has replayed.
 $primary->backup('backup');
 my $standby = PostgreSQL::Test::Cluster->new('standby');
 $standby->init_from_backup($primary, 'backup', has_streaming => 1);
+# Keep the promotion below out of the primary's archive.
+$standby->append_conf('postgresql.conf', 'archive_mode = off');
 $standby->start;
 $primary->wait_for_replay_catchup($standby);
 $standby->safe_psql('postgres',
@@ -280,22 +402,66 @@ $standby->safe_psql('postgres', 'SELECT pg_wal_replay_pause()');
 $standby->poll_query_until('postgres',
 	"SELECT pg_get_wal_replay_pause_state() = 'paused'")
   or die 'standby did not pause replay';
-$primary->safe_psql('postgres', 'INSERT INTO test_data VALUES (2)');
+my $paused_lsn = $standby->lsn('replay');
+my $next_xid = $primary->safe_psql('postgres', 'SELECT pg_current_xact_id()');
 $lsn = $primary->lsn('flush');
 $primary->wait_for_catchup($standby, 'flush', $lsn);
 my $cascade = connect_replication($standby);
+my $before_cascade = $standby->safe_psql('postgres', $slot_state);
+
+# An incorrect epoch must not turn an older horizon into the server's next
+# XID.  Even in the same epoch, a distance of half the XID space is ambiguous.
+for my $bad (
+	[ $next_xid - 1, 0, 1, 0 ],
+	[ $next_xid + 1, $next_xid - 1, 0, 1 ],
+	[ 0xFFFFFFFF, 0, 0xFFFFFFFF, 0 ],
+	[ $next_xid + 0x80000000, 0 ])
+{
+	start_feedback($cascade, $start);
+	send_horizons($cascade, @$bad);
+	reject_message($cascade, status_update($lsn),
+		qr/invalid hot standby feedback horizons/);
+}
+is($standby->safe_psql('postgres', $slot_state),
+	$before_cascade, 'invalid horizons leave the cascading slot unchanged');
+
 start_feedback($cascade, $start);
-reject_message($cascade, status_update($lsn), qr/is ahead of/);
+send_horizons($cascade, $next_xid + 1, $next_xid - 1);
+report_replay($cascade, $lsn);
+is( $standby->safe_psql('postgres', $slot_state),
+	join('|', $paused_lsn, $next_xid, $next_xid - 1),
+	'a cascading server limits replay and xmin but keeps an older catalog_xmin'
+);
+is( $standby->safe_psql(
+		'postgres',
+		"SELECT replay_lsn FROM pg_stat_replication WHERE state = 'feedback'"
+	),
+	$lsn,
+	'monitoring shows the downstream replay position');
+send_horizons($cascade, $next_xid + 0x7FFFFFFF, $next_xid + 1);
+report_replay($cascade, $lsn);
+is( $standby->safe_psql('postgres', $slot_state),
+	"$paused_lsn|$next_xid|$next_xid",
+	'a cascading server limits both future horizons to its next XID');
 $standby->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
 $primary->wait_for_replay_catchup($standby);
-start_feedback($cascade, $start);
+send_horizons($cascade, 0, 0);
 report_replay($cascade, $lsn);
+is($standby->safe_psql('postgres', $slot_state),
+	"$lsn||", 'the slot advances once the cascading server has caught up');
 
-# Promotion changes the upper bound of this already-open session.
+# Promotion changes the upper bound even for a report already in progress.
+send_horizons($cascade, $next_xid, 0);
 $standby->promote;
 $standby->safe_psql('postgres', 'INSERT INTO test_data VALUES (3)');
 my $new_lsn = $standby->lsn('flush');
 reject_message($cascade, status_update($new_lsn), qr/is not on timeline 1/);
+start_feedback($cascade, $start);
+send_horizons($cascade, $next_xid + 100000, 0);
+reject_message($cascade, status_update($lsn),
+	qr/invalid hot standby feedback horizons/);
+is($standby->safe_psql('postgres', $slot_state),
+	"$lsn||", 'promotion rejects reports past the fork and future horizons');
 start_feedback($cascade, $start);
 report_replay($cascade, $lsn);
 finish_copy($cascade, 'START_FEEDBACK');
@@ -305,11 +471,229 @@ send_message($cascade, 'X', '');
 $cascade->close();
 $standby->stop;
 
-# Leave the client idle. Shutdown must not wait for the checkpoint to be
-# confirmed by a standby that cannot receive it over this connection.
+# Feed an archive standby's actual replay positions through the raw client.
+# Keep the regular walreceiver out of the test: primary_conninfo is needed
+# only while replay is paused for the manual slot synchronization.
+sub archive_and_replay
+{
+	my ($node) = @_;
+	my $target = $primary->lsn('insert');
+	$primary->safe_psql('postgres', 'SELECT pg_switch_wal()');
+	$node->poll_query_until('postgres',
+		"SELECT pg_last_wal_replay_lsn() >= '$target'")
+	  or die "archive replay did not reach $target";
+	return $node->lsn('replay');
+}
+
+# No unrelated logical slot should protect the catalog rows below.
+$primary->safe_psql('postgres',
+	"SELECT pg_drop_replication_slot('logical_slot')");
+$primary->backup('archive_backup');
+my $archive = PostgreSQL::Test::Cluster->new('archive');
+$archive->init_from_backup($primary, 'archive_backup', has_restoring => 1);
+$archive->append_conf(
+	'postgresql.conf', q{
+wal_retrieve_retry_interval = '100ms'
+max_standby_archive_delay = 0
+primary_slot_name = 'start_feedback'
+hot_standby_feedback = on
+});
+$archive->start;
+start_feedback($sock, $start);
+my $before_sync = $primary->safe_psql('postgres', $slot_state);
+$primary->append_conf('postgresql.conf',
+	"synchronized_standby_slots = 'start_feedback'");
+$primary->reload;
+$primary->poll_query_until('postgres',
+	"SELECT current_setting('synchronized_standby_slots') = 'start_feedback'")
+  or die 'synchronized_standby_slots not reloaded';
+$primary->safe_psql(
+	'postgres', q{
+	SELECT pg_create_logical_replication_slot('failover_slot', 'test_decoding', false, false, true);
+	SELECT pg_log_standby_snapshot();
+});
+$lsn = archive_and_replay($archive);
+report_replay($sock, $lsn);
+send_horizons($sock, 0, 0);
+reject_message($sock, status_update($lsn),
+	qr/cannot disable hot standby feedback/);
+is( $primary->safe_psql('postgres', $slot_state),
+	$before_sync,
+	'no unprotected advancement after adding the slot to synchronized_standby_slots'
+);
+start_feedback($sock, $start);
+
+# Sample xmin before the standby has a logical slot.  Synchronize the slot
+# between the two messages, when no catalog_xmin has been reported yet.
+$archive->safe_psql('postgres', 'SELECT pg_wal_replay_pause()');
+$archive->poll_query_until('postgres',
+	"SELECT pg_get_wal_replay_pause_state() = 'paused'")
+  or die 'archive standby did not pause';
+my $conninfo = $primary->connstr . ' dbname=postgres';
+$archive->append_conf('postgresql.conf', "primary_conninfo = '$conninfo'");
+$archive->reload;
+$archive->poll_query_until('postgres',
+	"SELECT current_setting('primary_conninfo') <> ''")
+  or die 'primary_conninfo not set';
+my $get_xmin = 'SELECT pg_snapshot_xmin(pg_current_snapshot())';
+my $reader = $archive->background_psql('postgres');
+$reader->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ');
+$xmin = $reader->query_safe($get_xmin);
+send_horizons($sock, $xmin, 0);
+$archive->safe_psql(
+	'postgres',
+	'SELECT pg_sync_replication_slots()',
+	timeout => $PostgreSQL::Test::Utils::timeout_default);
+my $synced_slot = q{
+	SELECT catalog_xmin FROM pg_replication_slots
+	WHERE slot_name = 'failover_slot' AND synced AND NOT temporary
+	AND invalidation_reason IS NULL};
+$catalog_xmin = $archive->safe_psql('postgres', $synced_slot);
+cmp_ok($catalog_xmin, '>=', $xmin,
+	'the sampled xmin covers the new synchronized slot');
+report_replay($sock, $lsn);
+is($primary->safe_psql('postgres', $slot_state),
+	"$lsn|$xmin|", 'initial feedback protects the new slot with xmin');
+$archive->append_conf('postgresql.conf', "primary_conninfo = ''");
+$archive->reload;
+$archive->poll_query_until('postgres',
+	"SELECT current_setting('primary_conninfo') = ''")
+  or die 'primary_conninfo not cleared';
+$archive->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
+
+# Generate both a catalog deletion and a data deletion. The reader's
+# snapshot must survive the first VACUUM even with no standby delay.
+$primary->safe_psql('postgres', 'CREATE TABLE catalog_churn (i int)');
+my $drop_xid = $primary->safe_psql(
+	'postgres', q{
+	BEGIN;
+	SELECT pg_current_xact_id();
+	DROP TABLE catalog_churn;
+	COMMIT;
+});
+$primary->safe_psql(
+	'postgres', q{
+	DELETE FROM test_data WHERE i = 10;
+	VACUUM test_data;
+	SELECT pg_log_standby_snapshot();
+	INSERT INTO test_data VALUES (77);
+	SELECT pg_log_standby_snapshot();
+	INSERT INTO test_data VALUES (78);
+});
+$lsn = archive_and_replay($archive);
+is($reader->query_safe('SELECT count(*) FROM test_data WHERE i = 10'),
+	'1', 'xmin protects a standby snapshot from VACUUM');
+$reader->query_safe('COMMIT');
+$reader->quit;
+
+# Now the data horizon can advance beyond the DROP, but the synchronized
+# slot still needs catalog rows that the primary's logical slot will release.
+$xmin = $archive->safe_psql('postgres', $get_xmin);
+cmp_ok($xmin, '>', $drop_xid,
+	'data xmin no longer protects the dropped relation');
+my $decoder = $primary->background_psql('postgres');
+$decoder->query_until(
+	qr/decoding/, qq{
+	\\echo decoding
+	SELECT count(*) FROM pg_logical_slot_get_changes('failover_slot', '$lsn', NULL);
+	\\echo decoded
+});
+$primary->wait_for_event('client backend', 'WaitForStandbyConfirmation');
+report_replay($sock, $lsn);
+is( $primary->safe_psql(
+		'postgres', q{
+	SELECT count(*) FROM pg_stat_activity
+	WHERE wait_event = 'WaitForStandbyConfirmation'}),
+	'1',
+	'one horizon sample cannot confirm a second replay position');
+send_horizons($sock, $xmin, $catalog_xmin);
+report_replay($sock, $lsn);
+$decoder->query_until(qr/decoded/, '');
+$decoder->quit;
+is($primary->safe_psql('postgres', $slot_state),
+	"$lsn|$xmin|$catalog_xmin",
+	'physical slot retains the standby catalog horizon after decoding');
+cmp_ok(
+	$primary->safe_psql(
+		'postgres', q{
+	SELECT catalog_xmin FROM pg_replication_slots WHERE slot_name = 'failover_slot'}
+	),
+	'>',
+	$drop_xid,
+	'primary logical slot no longer protects the dropped relation');
+$primary->safe_psql('postgres', 'VACUUM pg_class');
+$primary->safe_psql('postgres', 'INSERT INTO test_data VALUES (80)');
+archive_and_replay($archive);
+is($archive->safe_psql('postgres', $synced_slot),
+	$catalog_xmin,
+	'synchronized failover slot survives replay of catalog VACUUM');
+
+# Control: remove the synchronization requirement and release the horizons.
+# The same VACUUM can now remove the catalog row the standby still needs.
+$primary->append_conf('postgresql.conf', "synchronized_standby_slots = ''");
+$primary->reload;
+$primary->poll_query_until('postgres',
+	"SELECT current_setting('synchronized_standby_slots') = ''")
+  or die 'synchronized_standby_slots not cleared';
+report_replay($sock, $lsn);
+send_horizons($sock, 0, 0);
+report_replay($sock, $lsn);
+is($primary->safe_psql('postgres', $slot_state),
+	"$lsn||",
+	'release both horizons after removing the synchronization requirement');
+$primary->safe_psql('postgres', 'VACUUM pg_class');
+$primary->safe_psql('postgres', 'INSERT INTO test_data VALUES (81)');
+archive_and_replay($archive);
+is( $archive->safe_psql(
+		'postgres', q{
+	SELECT invalidation_reason FROM pg_replication_slots
+	WHERE slot_name = 'failover_slot'}),
+	'rows_removed',
+	'without feedback the same VACUUM invalidates the synchronized slot');
+$archive->stop;
+finish_copy($sock, 'START_FEEDBACK');
+
+# Start a logical sender waiting for WAL that the feedback connection
+# cannot deliver.  Keep the sender's timeout from masking a missed wakeup.
+$primary->append_conf('postgresql.conf',
+	"synchronized_standby_slots = 'start_feedback'\nwal_sender_timeout = '1h'"
+);
+$primary->reload;
+$primary->poll_query_until('postgres',
+	"SELECT current_setting('synchronized_standby_slots') = 'start_feedback'")
+  or die 'synchronized_standby_slots not restored';
 start_feedback($sock, $start);
 $primary->wait_for_event('walsender', 'WalSenderMain');
+my $logical = connect_replication($primary, 1);
+send_message($logical, 'Q',
+	"START_REPLICATION SLOT failover_slot LOGICAL 0/0\0");
+receive_message($logical, 'W');
+$primary->wait_for_event('walsender', 'WaitForStandbyConfirmation');
+
+# The logical sender must notice that the slot became inactive even if
+# the physical connection stays open.  During shutdown the same check
+# raises an error instead of a warning.
+for my $end ('CopyDone', 'error')
+{
+	my $offset = -s $primary->logfile;
+	if ($end eq 'CopyDone')
+	{
+		finish_copy($sock, 'START_FEEDBACK');
+	}
+	else
+	{
+		reject_message($sock, status_update('0/0'), qr/is not on timeline 1/);
+	}
+	$primary->wait_for_log(
+		qr/replication slot "start_feedback" .* does not have active_pid/,
+		$offset);
+	$primary->wait_for_event('walsender', 'WaitForStandbyConfirmation');
+	start_feedback($sock, $start);
+}
+
+# Shutdown must not wait for the standby to confirm any more WAL.
 $primary->stop('fast');
+$logical->close();
 unlike(
 	slurp_file($primary->logfile),
 	qr/feedback_client FATAL:/,

@@ -5317,7 +5317,7 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
       </term>
       <listitem>
        <para>
-        A comma-separated list of streaming replication standby server slot names
+        A comma-separated list of physical standby server slot names
         that logical WAL sender processes will wait for. Logical WAL sender processes
         will send decoded changes to plugins only after the specified replication
         slots confirm receiving WAL. This guarantees that logical replication
@@ -5338,6 +5338,14 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
         when used with logical failover slots, will block until all
         physical slots specified in <varname>synchronized_standby_slots</varname> have
         confirmed WAL receipt.
+       </para>
+       <para>
+        A standby using
+        <link linkend="protocol-replication-start-feedback"><literal>START_FEEDBACK</literal></link>
+        confirms WAL through its replay position.  It must provide hot standby
+        feedback to advance a slot listed here.  Logical decoding can therefore
+        wait for archive delivery and replay, including any configured replay
+        delay.
        </para>
        <para>
         The standbys corresponding to the physical replication slots in

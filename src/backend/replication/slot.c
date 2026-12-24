@@ -824,6 +824,15 @@ ReplicationSlotRelease(void)
 			ReplicationSlotSetInactiveSince(slot, now, false);
 			SpinLockRelease(&slot->mutex);
 			ConditionVariableBroadcast(&slot->active_cv);
+
+			/*
+			 * A logical sender shutting down may have seen this feedback slot
+			 * active and gone back to sleep waiting for confirmation. Wake it
+			 * after marking the slot inactive, even if the feedback
+			 * connection stays open for another command.
+			 */
+			if (MyWalSnd && MyWalSnd->state == WALSNDSTATE_FEEDBACK)
+				ConditionVariableBroadcast(&WalSndCtl->wal_confirm_rcv_cv);
 		}
 		else
 			ReplicationSlotSetInactiveSince(slot, now, true);

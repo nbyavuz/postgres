@@ -3036,17 +3036,57 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
        as described for <literal>START_REPLICATION</literal>, with both the
        write and flush locations set to zero.  The applied location is the end
        of the last record replayed on the specified timeline.  It must not be
-       ahead of the server's flush location or, if the server is in recovery,
-       its replay location.  Start a new session to report replay on another
-       timeline.
+       ahead of the server's flush location, unless the server is in recovery.
+       Start a new session to report replay on another timeline.
       </para>
 
       <para>
        The server reports the applied location in
        <structfield>pg_stat_replication.replay_lsn</structfield>.
-       These updates do not advance the slot or acknowledge synchronous
-       commits.  The connection uses one of the
+       A status update by itself does not advance the slot.  A feedback-only
+       connection never acknowledges synchronous commits and uses one of the
        <xref linkend="guc-max-wal-senders"/> slots.
+      </para>
+
+      <para>
+       To advance the slot, send a hot standby feedback message
+       (<literal>h</literal>) immediately followed by a standby status update
+       (<literal>r</literal>).  Sample the replay location <emphasis>before</emphasis>
+       collecting the transaction ID horizons.  The server validates both
+       messages before applying the horizons and then advancing the slot's
+       <structfield>restart_lsn</structfield> to the replay location.  This
+       can allow logical decoding waiting for
+       <xref linkend="guc-synchronized-standby-slots"/> to proceed.  A report
+       at or behind the slot's current position can still update the horizons
+       but never moves the slot backwards.  A server in recovery advances the
+       slot no further than its own replay location.  Ending the session
+       discards an unmatched feedback message.  Sending two consecutive hot
+       standby feedback messages is an error.
+      </para>
+
+      <para>
+       With <xref linkend="guc-hot-standby-feedback"/> enabled, report a valid
+       <literal>xmin</literal> even when there is no
+       <literal>catalog_xmin</literal>.  The server checks each nonzero
+       transaction ID together with its epoch.  The difference from the
+       server's next transaction ID must be less than
+       2<superscript>31</superscript>.  A primary rejects a later transaction
+       ID.  A server in recovery uses its own next transaction ID in place
+       of a later one within this range.
+      </para>
+
+      <para>
+       A report can ask for an older horizon than before, for example if the
+       standby restarts from an earlier position.  The server then moves the
+       horizon back only as far as the older rows are still protected, for
+       example by another replication slot.
+       With hot standby feedback disabled, send zero for both
+       transaction IDs in each pair to release any previously held horizons.
+       This is rejected if the physical slot is listed in
+       <varname>synchronized_standby_slots</varname>.  Enable hot standby
+       feedback before adding the slot to that list and keep it enabled until
+       the slot has been removed from the list.  Feedback cannot restore rows
+       that have already been removed.
       </para>
 
       <para>

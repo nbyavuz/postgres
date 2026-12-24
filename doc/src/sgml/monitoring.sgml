@@ -1569,7 +1569,10 @@ description | Waiting for a newly initialized WAL file to reach durable storage
       </para>
       <para>
        Last write-ahead log location replayed into the database on this
-       standby server
+       standby server.  In the <literal>feedback</literal> state, a standby
+       reading from the archive can report a position ahead of the sending
+       server's own replay position.  In that case the sending server advances
+       the physical replication slot only as far as it has replayed.
       </para></entry>
      </row>
 
