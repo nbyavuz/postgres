@@ -432,11 +432,20 @@ postgres=# SELECT * from pg_logical_slot_get_changes('regression_slot', NULL, NU
      is expected when sending changes to logical subscribers due to the waiting
      on slots named in
      <link linkend="guc-synchronized-standby-slots"><varname>synchronized_standby_slots</varname></link>.
-     When <varname>synchronized_standby_slots</varname> is utilized, the
-     primary server will not completely shut down until the corresponding
-     standbys, associated with the physical replication slots specified
-     in <varname>synchronized_standby_slots</varname>, have confirmed
-     receiving the WAL up to the latest flushed position on the primary server.
+     During shutdown, logical WAL senders also wait for these standbys to
+     confirm the latest flushed position on the primary server.
+    </para>
+
+    <para>
+     For a <link linkend="feedback-only-replication">feedback-only standby</link>,
+     confirmation depends on archive delivery, replay, and the next feedback
+     report.  Set <xref linkend="guc-wal-receiver-status-interval"/> to a
+     positive value and enable hot standby feedback before adding the physical
+     slot to <varname>synchronized_standby_slots</varname>.  The slot sync
+     worker uses a separate connection.  During primary shutdown the feedback
+     connection closes without sending any remaining WAL.  A logical WAL
+     sender still waiting for confirmation will then exit with an error
+     because the physical slot is inactive.
     </para>
 
     <note>
