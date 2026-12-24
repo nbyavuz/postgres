@@ -78,6 +78,7 @@
 #include "replication/slot.h"
 #include "replication/slotsync.h"
 #include "replication/syncrep.h"
+#include "replication/walreceiver.h"
 #include "storage/aio.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
@@ -501,6 +502,12 @@ static const struct config_enum_entry wal_compression_options[] = {
 	{"no", WAL_COMPRESSION_NONE, true},
 	{"1", WAL_COMPRESSION_ON, true},
 	{"0", WAL_COMPRESSION_NONE, true},
+	{NULL, 0, false}
+};
+
+static const struct config_enum_entry wal_receiver_mode_options[] = {
+	{"normal", WAL_RECEIVER_NORMAL, false},
+	{"feedback_only", WAL_RECEIVER_FEEDBACK_ONLY, false},
 	{NULL, 0, false}
 };
 

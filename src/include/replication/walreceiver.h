@@ -24,7 +24,15 @@
 #include "storage/spin.h"
 #include "utils/tuplestore.h"
 
+/* Values for wal_receiver_mode */
+typedef enum
+{
+	WAL_RECEIVER_NORMAL,
+	WAL_RECEIVER_FEEDBACK_ONLY,
+} WalReceiverMode;
+
 /* user-settable parameters */
+extern PGDLLIMPORT int wal_receiver_mode;
 extern PGDLLIMPORT int wal_receiver_status_interval;
 extern PGDLLIMPORT int wal_receiver_timeout;
 extern PGDLLIMPORT bool hot_standby_feedback;
@@ -45,8 +53,7 @@ extern PGDLLIMPORT bool hot_standby_feedback;
 typedef enum
 {
 	WALRCV_STOPPED,				/* stopped and mustn't start up again */
-	WALRCV_STARTING,			/* launched, but the process hasn't
-								 * initialized yet */
+	WALRCV_STARTING,			/* requested, but not yet initialized */
 	WALRCV_CONNECTING,			/* connecting to upstream server */
 	WALRCV_STREAMING,			/* walreceiver is streaming */
 	WALRCV_FEEDBACK,			/* reporting replay without receiving WAL */

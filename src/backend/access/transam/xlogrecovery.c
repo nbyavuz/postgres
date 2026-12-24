@@ -1089,10 +1089,21 @@ validateRecoveryParameters(void)
 	 */
 	if (StandbyModeRequested)
 	{
+		if (wal_receiver_mode == WAL_RECEIVER_FEEDBACK_ONLY && !EnableHotStandby)
+			ereport(WARNING,
+					(errmsg("cannot start feedback-only WAL receiver because \"%s\" is disabled",
+							"hot_standby")));
+
 		if ((PrimaryConnInfo == NULL || strcmp(PrimaryConnInfo, "") == 0) &&
 			(recoveryRestoreCommand == NULL || strcmp(recoveryRestoreCommand, "") == 0))
 			ereport(WARNING,
 					(errmsg("specified neither \"primary_conninfo\" nor \"restore_command\""),
+					 errhint("The database server will regularly poll the pg_wal subdirectory to check for files placed there.")));
+		else if (wal_receiver_mode == WAL_RECEIVER_FEEDBACK_ONLY &&
+				 (recoveryRestoreCommand == NULL || strcmp(recoveryRestoreCommand, "") == 0))
+			ereport(WARNING,
+					(errmsg("\"%s\" is not set, but \"%s\" is \"%s\"",
+							"restore_command", "wal_receiver_mode", "feedback_only"),
 					 errhint("The database server will regularly poll the pg_wal subdirectory to check for files placed there.")));
 	}
 	else
@@ -1474,7 +1485,7 @@ FinishWalRecovery(void)
 	 * Note that standby mode must be turned off after killing WAL receiver,
 	 * i.e., calling XLogShutdownWalRcv().
 	 */
-	Assert(!WalRcvStreaming());
+	Assert(!WalRcvRunning());
 	StandbyMode = false;
 
 	/*
@@ -2290,6 +2301,11 @@ CheckRecoveryConsistency(void)
 		LocalHotStandbyActive = true;
 
 		SendPostmasterSignal(PMSIGNAL_BEGIN_HOT_STANDBY);
+
+		/* Feedback needs a valid snapshot, but does not need a WAL stream. */
+		if (StandbyMode && wal_receiver_mode == WAL_RECEIVER_FEEDBACK_ONLY &&
+			!IsPromoteSignaled() && !LocalPromoteIsTriggered)
+			RequestWalReceiverFeedback();
 	}
 }
 
@@ -3815,8 +3831,8 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 			case XLOG_FROM_PG_WAL:
 
 				/*
-				 * WAL receiver must not be running when reading WAL from
-				 * archive or pg_wal.
+				 * A feedback-only receiver can run while reading WAL from
+				 * archive or pg_wal, but a streaming receiver cannot.
 				 */
 				Assert(!WalRcvStreaming());
 
@@ -3886,7 +3902,7 @@ WaitForWALToBecomeAvailable(XLogRecPtr RecPtr, bool randAccess,
 					 * that when we later jump backwards to start redo at
 					 * RedoStartLSN, we will have the logs streamed already.
 					 */
-					if (startWalReceiver &&
+					if (startWalReceiver && wal_receiver_mode == WAL_RECEIVER_NORMAL &&
 						PrimaryConnInfo && strcmp(PrimaryConnInfo, "") != 0)
 					{
 						XLogRecPtr	ptr;

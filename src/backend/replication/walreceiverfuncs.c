@@ -96,8 +96,11 @@ WalRcvGetStateAndCheckTimeout(bool *feedback_only)
 	 * the state to STOPPED ensures that if walreceiver later does start up
 	 * after all, it will see that it's not supposed to be running and die
 	 * without doing anything.
+	 *
+	 * Only streaming makes recovery wait for the receiver.  A feedback
+	 * request can be waiting for a scheduled retry for longer than this.
 	 */
-	if (state == WALRCV_STARTING)
+	if (state == WALRCV_STARTING && wal_receiver_mode == WAL_RECEIVER_NORMAL)
 	{
 		pg_time_t	now = (pg_time_t) time(NULL);
 
@@ -182,6 +185,8 @@ ShutdownWalRcv(void)
 			break;
 		case WALRCV_STARTING:
 			walrcv->walRcvState = WALRCV_STOPPED;
+			/* Discard any pending streaming connection string. */
+			memset(walrcv->conninfo, 0, MAXCONNINFO);
 			stopped = true;
 			break;
 

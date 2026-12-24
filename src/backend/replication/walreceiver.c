@@ -77,6 +77,7 @@
 #include "replication/walreceiver.h"
 #include "replication/walsender.h"
 #include "storage/ipc.h"
+#include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/procsignal.h"
@@ -91,6 +92,7 @@
 
 
 /* GUC variables */
+int			wal_receiver_mode = WAL_RECEIVER_NORMAL;
 int			wal_receiver_status_interval;
 int			wal_receiver_timeout;
 bool		hot_standby_feedback;
@@ -306,6 +308,7 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	walrcv->ready_to_display = true;
 	SpinLockRelease(&walrcv->mutex);
 
+	/* Settings can change during process startup on EXEC_BACKEND builds. */
 	if (feedback_only && (wal_receiver_status_interval == 0 ||
 						  PrimaryConnInfo[0] == '\0' || slotname[0] == '\0' ||
 						  !HotStandbyActive() || PromoteIsTriggered()))
@@ -1032,13 +1035,14 @@ WalRcvFetchTimeLineHistoryFiles(TimeLineID first, TimeLineID last)
 }
 
 /*
- * Mark us as STOPPED in shared memory at exit.
+ * Mark us as stopped, or queue another feedback attempt, at exit.
  */
 static void
 WalRcvDie(int code, Datum arg)
 {
 	WalRcvData *walrcv = WalRcv;
 	TimeLineID *startpointTLI_p = (TimeLineID *) DatumGetPointer(arg);
+	bool		retry = startpointTLI_p == NULL && !PromoteIsTriggered();
 
 	if (startpointTLI_p != NULL)
 	{
@@ -1066,20 +1070,33 @@ WalRcvDie(int code, Datum arg)
 		   walrcv->walRcvState == WALRCV_WAITING ||
 		   walrcv->walRcvState == WALRCV_STOPPING);
 	Assert(walrcv->pid == MyProcPid);
-	walrcv->walRcvState = WALRCV_STOPPED;
 	walrcv->pid = 0;
 	walrcv->procno = INVALID_PROC_NUMBER;
 	walrcv->ready_to_display = false;
+
+	/*
+	 * Only startup can cancel a feedback request.  Even if we saw a zero
+	 * status interval, startup might see only a later reload that enables
+	 * reporting again.  Leave the request pending and let the postmaster
+	 * check its current settings before launching a replacement.
+	 */
+	if (walrcv->walRcvState == WALRCV_STOPPING)
+		retry = false;
+	walrcv->walRcvState = retry ? WALRCV_STARTING : WALRCV_STOPPED;
 	SpinLockRelease(&walrcv->mutex);
 
-	ConditionVariableBroadcast(&walrcv->walRcvStoppedCV);
+	if (retry)
+		SendPostmasterSignal(PMSIGNAL_RETRY_WALRECEIVER);
+	else
+		ConditionVariableBroadcast(&walrcv->walRcvStoppedCV);
 
 	/* Terminate the connection gracefully. */
 	if (wrconn != NULL)
 		walrcv_disconnect(wrconn);
 
-	/* Wake up the startup process to notice promptly that we're gone */
-	WakeupRecovery();
+	/* Only streaming recovery waits for the receiver. */
+	if (startpointTLI_p != NULL)
+		WakeupRecovery();
 }
 
 /*

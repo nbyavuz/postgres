@@ -5406,7 +5406,8 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
           <xref linkend="logicaldecoding-replication-slots-synchronization"/>),
           it is also necessary to specify a valid <literal>dbname</literal>
           in the <varname>primary_conninfo</varname> string. This will only be
-          used for slot synchronization. It is ignored for streaming.
+          used for slot synchronization. It is ignored for physical streaming
+          and feedback-only connections.
          </para>
          <para>
           This parameter can only be set in the <filename>postgresql.conf</filename>
@@ -5427,10 +5428,11 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
         </term>
         <listitem>
          <para>
-          Optionally specifies an existing replication slot to be used when
-          connecting to the sending server via streaming replication to control
-          resource removal on the upstream node
+          Specifies an existing replication slot to use when connecting to the
+          sending server to control resource removal on the upstream node
           (see <xref linkend="streaming-replication-slots"/>).
+          This setting is optional for streaming replication and required for
+          feedback-only connections (see <xref linkend="guc-wal-receiver-mode"/>).
           This parameter can only be set in the <filename>postgresql.conf</filename>
           file or on the server command line.
           If this parameter is changed while the WAL receiver process is running,
@@ -5546,6 +5548,43 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-wal-receiver-mode" xreflabel="wal_receiver_mode">
+      <term><varname>wal_receiver_mode</varname> (<type>enum</type>)
+      <indexterm>
+       <primary><varname>wal_receiver_mode</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        Controls how a standby uses its WAL receiver.  In the default mode,
+        <literal>normal</literal>, the standby can request WAL from the
+        sending server after exhausting the archive and local
+        <filename>pg_wal</filename>.  In <literal>feedback_only</literal>
+        mode, the standby reads WAL exclusively from those two sources,
+        including during startup.  It waits for missing WAL and never
+        switches to streaming.  This parameter can only be set at server
+        start.
+       </para>
+       <para>
+        Once hot standby is active, a feedback-only WAL receiver reports
+        replay progress and, if <xref linkend="guc-hot-standby-feedback"/>
+        is enabled, the standby's transaction ID horizons.  The connection
+        requires <xref linkend="guc-primary-conninfo"/>, an existing persistent
+        physical slot named by <xref linkend="guc-primary-slot-name"/> that
+        has reserved WAL, and a sending server that supports
+        <link linkend="protocol-replication-start-feedback"><literal>START_FEEDBACK</literal></link>.
+        The receiver never creates a temporary slot.  A missing setting or a
+        failed connection does not stop archive recovery.
+       </para>
+       <para>
+        Setting <xref linkend="guc-wal-receiver-status-interval"/> to zero
+        disables the feedback-only connection.  The standby continues to
+        use the same WAL sources.  A feedback-only connection cannot
+        acknowledge synchronous commits.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-wal-receiver-status-interval" xreflabel="wal_receiver_status_interval">
       <term><varname>wal_receiver_status_interval</varname> (<type>integer</type>)
       <indexterm>
@@ -5559,7 +5598,7 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
        to the primary or upstream standby, where it can be seen using the
        <link linkend="monitoring-pg-stat-replication-view">
        <structname>pg_stat_replication</structname></link>
-       view.  The standby will report
+       view.  In normal mode, the standby will report
        the last write-ahead log location it has written, the last position it
        has flushed to disk, and the last position it has applied.
        This parameter's value is the maximum amount of time between reports.
@@ -5570,6 +5609,8 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
        or when <varname>synchronous_commit</varname> is set to
        <literal>remote_apply</literal>.
        Thus, the apply position may lag slightly behind the true position.
+       In <literal>feedback_only</literal> mode, only the applied location is
+       reported, and zero disables the connection.
        If this value is specified without units, it is taken as seconds.
        The default value is 10 seconds. This parameter can only be set in
        the <filename>postgresql.conf</filename> file or on the server
@@ -5591,8 +5632,11 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
         about queries currently executing on the standby. This parameter can
         be used to eliminate query cancels caused by cleanup records, but
         can cause database bloat on the primary for some workloads.
-        Feedback messages will not be sent more frequently than once per
-        <varname>wal_receiver_status_interval</varname>. The default value is
+        In normal mode, feedback messages will not be sent more frequently
+        than once per <varname>wal_receiver_status_interval</varname>.
+        In <literal>feedback_only</literal> mode, the receiver sends feedback
+        with each status update, including replies to keepalive requests.
+        The default value is
         <literal>off</literal>. This parameter can only be set in the
         <filename>postgresql.conf</filename> file or on the server command line.
        </para>
@@ -5642,6 +5686,11 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
         available from any sources (streaming physical replication,
         local <filename>pg_wal</filename> or WAL archive) before trying
         again to retrieve WAL data.
+        In <literal>feedback_only</literal> mode this also sets the delay
+        before retrying a failed feedback connection.  Retries continue even
+        while replay is paused or <xref linkend="guc-restore-command"/> is
+        running.  A configuration reload ends a pending retry delay.  Each
+        attempt uses the latest connection settings loaded by the postmaster.
         If this value is specified without units, it is taken as milliseconds.
         The default value is 5 seconds.
         This parameter can only be set in

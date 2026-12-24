@@ -49,7 +49,16 @@ physical slot.  The receiver exits when replay changes timelines, because
 a session covers only one timeline.
 
 Each feedback receiver inherits primary_conninfo and primary_slot_name
-from the postmaster.
+from the postmaster.  The postmaster stops the receiver when either setting
+changes or reporting is disabled.  It keeps the request pending until the
+settings allow a new launch.  This avoids losing a restart when startup
+misses a change to wal_receiver_status_interval between reloads.  Startup
+can cancel a pending request or prevent the receiver from retrying on exit.
+
+After a timeline change or a connection failure the receiver queues another
+start request.  It asks the postmaster to delay the launch by
+wal_retrieve_retry_interval.  This works even if startup is paused or
+blocked in restore_command.
 
 Walsender IPC
 -------------

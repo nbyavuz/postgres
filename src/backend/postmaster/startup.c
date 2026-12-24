@@ -26,6 +26,7 @@
 #include "miscadmin.h"
 #include "postmaster/auxprocess.h"
 #include "postmaster/startup.h"
+#include "replication/walreceiver.h"
 #include "storage/ipc.h"
 #include "storage/pmsignal.h"
 #include "storage/procsignal.h"
@@ -145,7 +146,9 @@ StartupRereadConfig(void)
 	pfree(conninfo);
 	pfree(slotname);
 
-	if (conninfoChanged || slotnameChanged || tempSlotChanged)
+	/* The postmaster handles feedback receiver restarts. */
+	if (wal_receiver_mode == WAL_RECEIVER_NORMAL &&
+		(conninfoChanged || slotnameChanged || tempSlotChanged))
 		StartupRequestWalReceiverRestart();
 }
 
