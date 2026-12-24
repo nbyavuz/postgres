@@ -187,6 +187,15 @@ static XLogRecPtr sendTimeLineValidUpto = InvalidXLogRecPtr;
 /* Range of WAL for which a START_FEEDBACK client can report replay. */
 static TimeLineHistoryEntry feedbackTimeLine;
 
+/* START_FEEDBACK pairs a hot standby feedback message with a status update. */
+static struct
+{
+	FullTransactionId xmin;
+	FullTransactionId catalogXmin;
+	bool		pending;		/* waiting for the matching status update */
+	bool		established;	/* initial horizons have been saved */
+}			feedbackHorizons;
+
 /*
  * How far have we sent WAL already? This is also advertised in
  * MyWalSnd->sentPtr.  (Actually, this is the next WAL location to send.)
@@ -308,6 +317,7 @@ static void StartLogicalReplication(StartReplicationCmd *cmd);
 static void StartFeedback(StartFeedbackCmd *cmd);
 static void ProcessStandbyMessage(void);
 static void ProcessStandbyReplyMessage(void);
+static void ConfirmFeedback(XLogRecPtr applyPtr, bool inRecovery);
 static void ProcessStandbyHSFeedbackMessage(void);
 static void ProcessStandbyPSRequestMessage(void);
 static void ProcessRepliesIfAny(void);
@@ -1194,6 +1204,9 @@ StartFeedback(StartFeedbackCmd *cmd)
 	SetFeedbackTimeLine(cmd->timeline, currentTLI);
 	AcquireFeedbackSlot(cmd->slotname);
 
+	feedbackHorizons.pending = false;
+	feedbackHorizons.established = false;
+
 	/* A previous command on this connection might have streamed WAL. */
 	streamingDoneSending = streamingDoneReceiving = false;
 	sentPtr = InvalidXLogRecPtr;
@@ -1210,8 +1223,8 @@ StartFeedback(StartFeedbackCmd *cmd)
 	replication_active = false;
 	if (got_STOPPING)
 		proc_exit(0);
-	WalSndSetState(WALSNDSTATE_STARTUP);
 	ReplicationSlotRelease();
+	WalSndSetState(WALSNDSTATE_STARTUP);
 
 	/* libpqrcv_endstreaming expects a separate completion for COPY. */
 	SetQueryCompletion(&qc, CMDTAG_COPY, 0);
@@ -2650,7 +2663,8 @@ ProcessStandbyMessage(void)
 	msgtype = pq_getmsgbyte(&reply_message);
 
 	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK &&
-		msgtype != PqReplMsg_StandbyStatusUpdate)
+		msgtype != PqReplMsg_StandbyStatusUpdate &&
+		msgtype != PqReplMsg_HotStandbyFeedback)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
 				 errmsg("unexpected message type \"%c\" during %s",
@@ -2719,11 +2733,12 @@ static void
 ProcessFeedbackReply(XLogRecPtr applyPtr, TimestampTz replyTime,
 					 bool replyRequested)
 {
+	bool		inRecovery = RecoveryInProgress();
 	TimeLineID	currentTLI;
 	XLogRecPtr	limit;
 
 	/* A cascading sender may have received WAL it hasn't replayed yet. */
-	if (RecoveryInProgress())
+	if (inRecovery)
 		limit = GetXLogReplayRecPtr(&currentTLI);
 	else
 		limit = GetFlushRecPtr(&currentTLI);
@@ -2740,11 +2755,15 @@ ProcessFeedbackReply(XLogRecPtr applyPtr, TimestampTz replyTime,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("replay position %X/%08X is not on timeline %u",
 						LSN_FORMAT_ARGS(applyPtr), feedbackTimeLine.tli)));
-	if (applyPtr > limit)
+	if (applyPtr > limit && !inRecovery)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("replay position %X/%08X is ahead of this server's WAL position %X/%08X",
 						LSN_FORMAT_ARGS(applyPtr), LSN_FORMAT_ARGS(limit))));
+
+	/* A cascading sender can only confirm WAL it has replayed itself. */
+	if (feedbackHorizons.pending)
+		ConfirmFeedback(Min(applyPtr, limit), inRecovery);
 
 	SpinLockAcquire(&MyWalSnd->mutex);
 	MyWalSnd->apply = applyPtr;
@@ -2877,9 +2896,16 @@ ProcessStandbyReplyMessage(void)
 	}
 }
 
-/* compute new replication slot xmin horizon if needed */
+/*
+ * Update a physical slot's horizons.  Ignore a horizon that would move
+ * backwards, unless the caller holds the locks needed to install it safely.
+ * In that case, the caller decides how far back it can move, and we always
+ * recompute the global horizons.
+ */
 static void
-PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin, TransactionId feedbackCatalogXmin)
+PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin,
+							   TransactionId feedbackCatalogXmin,
+							   bool already_locked)
 {
 	bool		changed = false;
 	ReplicationSlot *slot = MyReplicationSlot;
@@ -2888,11 +2914,11 @@ PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin, TransactionId feedbac
 	MyProc->xmin = InvalidTransactionId;
 
 	/*
-	 * For physical replication we don't need the interlock provided by xmin
-	 * and effective_xmin since the consequences of a missed increase are
-	 * limited to query cancellations, so set both at once.
+	 * Physical replication updates both values together.  START_FEEDBACK
+	 * saves the initial horizons before confirming replay to logical senders.
 	 */
-	if (!TransactionIdIsNormal(slot->data.xmin) ||
+	if (already_locked ||
+		!TransactionIdIsNormal(slot->data.xmin) ||
 		!TransactionIdIsNormal(feedbackXmin) ||
 		TransactionIdPrecedes(slot->data.xmin, feedbackXmin))
 	{
@@ -2900,7 +2926,8 @@ PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin, TransactionId feedbac
 		slot->data.xmin = feedbackXmin;
 		slot->effective_xmin = feedbackXmin;
 	}
-	if (!TransactionIdIsNormal(slot->data.catalog_xmin) ||
+	if (already_locked ||
+		!TransactionIdIsNormal(slot->data.catalog_xmin) ||
 		!TransactionIdIsNormal(feedbackCatalogXmin) ||
 		TransactionIdPrecedes(slot->data.catalog_xmin, feedbackCatalogXmin))
 	{
@@ -2913,7 +2940,7 @@ PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin, TransactionId feedbac
 	if (changed)
 	{
 		ReplicationSlotMarkDirty();
-		ReplicationSlotsComputeRequiredXmin(false);
+		ReplicationSlotsComputeRequiredXmin(already_locked);
 	}
 }
 
@@ -2945,7 +2972,8 @@ TransactionIdInRecentPast(TransactionId xid, uint32 epoch)
 	}
 	else
 	{
-		if (epoch + 1 != nextEpoch)
+		/* Epoch zero has no preceding epoch. */
+		if (nextEpoch == 0 || epoch != nextEpoch - 1)
 			return false;
 	}
 
@@ -2953,6 +2981,151 @@ TransactionIdInRecentPast(TransactionId xid, uint32 epoch)
 		return false;			/* epoch OK, but it's wrapped around */
 
 	return true;
+}
+
+/*
+ * Check a START_FEEDBACK horizon before discarding its epoch.  The slot
+ * stores a 32-bit XID, so the reported value must be less than half the XID
+ * space away from our next XID, even across wraparound.
+ *
+ * A standby reading the archive can overtake a cascading sender.  In that
+ * case, use our next XID for a future horizon to protect at least as much.
+ */
+static TransactionId
+ValidateFeedbackXid(FullTransactionId fxid, FullTransactionId nextXid,
+					bool inRecovery)
+{
+	TransactionId xid = XidFromFullTransactionId(fxid);
+	uint64		reported = U64FromFullTransactionId(fxid);
+	uint64		next = U64FromFullTransactionId(nextXid);
+
+	if (TransactionIdIsNormal(xid))
+	{
+		if (reported <= next && next - reported <= PG_INT32_MAX)
+			return xid;
+		if (inRecovery && reported > next && reported - next <= PG_INT32_MAX)
+			return XidFromFullTransactionId(nextXid);
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("invalid hot standby feedback horizons")));
+}
+
+/*
+ * Apply a complete START_FEEDBACK report.  We own the physical slot, so its
+ * horizons and restart_lsn cannot change under us.
+ */
+static void
+ConfirmFeedback(XLogRecPtr applyPtr, bool inRecovery)
+{
+	ReplicationSlot *slot = MyReplicationSlot;
+	TransactionId xmin = InvalidTransactionId;
+	TransactionId catalogXmin = InvalidTransactionId;
+	bool		movesBack = false;
+
+	Assert(feedbackHorizons.pending);
+	feedbackHorizons.pending = false;
+
+	/* Only an explicit pair of invalid XIDs disables hot standby feedback. */
+	if (!FullTransactionIdIsValid(feedbackHorizons.xmin) &&
+		!FullTransactionIdIsValid(feedbackHorizons.catalogXmin))
+	{
+		if (SlotExistsInSyncStandbySlots(NameStr(slot->data.name)))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("cannot disable hot standby feedback for replication slot \"%s\"",
+							NameStr(slot->data.name)),
+					 errdetail("The slot is listed in \"synchronized_standby_slots\"."),
+					 errhint("Enable \"hot_standby_feedback\" on the standby.")));
+		feedbackHorizons.established = false;
+	}
+	else
+	{
+		TransactionId prevCatalogXmin = slot->data.catalog_xmin;
+		FullTransactionId nextXid = ReadNextFullTransactionId();
+
+		/*
+		 * On a standby, GetOldestSafeDecodingTransactionId() starts a new
+		 * synchronized slot at the oldest of nextXid and both slot horizons.
+		 * GetReplicationHorizons() includes the data slot horizon in xmin,
+		 * which is at most latestCompletedXid + 1.  Thus the older of xmin
+		 * and catalog_xmin protects a slot created after the sample too. We
+		 * need a valid xmin even if there is no catalog_xmin yet.
+		 */
+		xmin = ValidateFeedbackXid(feedbackHorizons.xmin, nextXid, inRecovery);
+		if (FullTransactionIdIsValid(feedbackHorizons.catalogXmin))
+			catalogXmin = ValidateFeedbackXid(feedbackHorizons.catalogXmin,
+											  nextXid, inRecovery);
+
+		/*
+		 * A standby can need older rows than it last reported.  It might have
+		 * restarted from an earlier position, or a cascading standby with an
+		 * older snapshot might have connected to it.  If only xmin was set,
+		 * it was the catalog horizon too.
+		 */
+		if (!TransactionIdIsValid(prevCatalogXmin))
+			prevCatalogXmin = slot->data.xmin;
+		movesBack = (TransactionIdIsNormal(slot->data.xmin) &&
+					 TransactionIdPrecedes(xmin, slot->data.xmin)) ||
+			(TransactionIdIsNormal(catalogXmin) &&
+			 TransactionIdIsNormal(prevCatalogXmin) &&
+			 TransactionIdPrecedes(catalogXmin, prevCatalogXmin));
+	}
+
+	/*
+	 * Before the first confirmation, or if a horizon moves backwards,
+	 * interlock with concurrent horizon computations as in
+	 * CreateInitDecodingContext().  An older scan must not overwrite the
+	 * newly installed protection.  Save it before a logical slot can durably
+	 * advance past it.  Other reports can only relax this protection, so the
+	 * previous on-disk horizon is safe.
+	 */
+	if (TransactionIdIsValid(xmin) &&
+		(!feedbackHorizons.established || movesBack))
+	{
+		LWLockAcquire(ReplicationSlotControlLock, LW_EXCLUSIVE);
+		LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
+
+		/*
+		 * VACUUM may already have removed rows that the standby now needs.
+		 * New logical slots trust our horizons, so an older one must not
+		 * claim to protect such rows.  Move back only as far as rows are
+		 * still protected, for example by another slot.  The current horizons
+		 * of this slot count too, so this never moves them forward.
+		 */
+		if (movesBack)
+		{
+			TransactionId safeXid;
+
+			safeXid = GetOldestSafeDecodingTransactionId(false);
+			if (TransactionIdPrecedes(xmin, safeXid))
+				xmin = safeXid;
+
+			safeXid = GetOldestSafeDecodingTransactionId(true);
+			if (TransactionIdIsValid(catalogXmin) &&
+				TransactionIdPrecedes(catalogXmin, safeXid))
+				catalogXmin = safeXid;
+		}
+
+		if (!feedbackHorizons.established ||
+			xmin != slot->data.xmin || catalogXmin != slot->data.catalog_xmin)
+			PhysicalReplicationSlotNewXmin(xmin, catalogXmin, true);
+		LWLockRelease(ProcArrayLock);
+		LWLockRelease(ReplicationSlotControlLock);
+		ReplicationSlotSave();
+		feedbackHorizons.established = true;
+	}
+	else if (xmin != slot->data.xmin || catalogXmin != slot->data.catalog_xmin)
+		PhysicalReplicationSlotNewXmin(xmin, catalogXmin, false);
+
+	/*
+	 * StandbySlotsHaveCaughtup() can see restart_lsn even before we wake
+	 * logical senders.  Publish it last, and never rewind a slot that was
+	 * previously used for streaming.
+	 */
+	if (applyPtr > slot->data.restart_lsn)
+		PhysicalConfirmReceivedLocation(applyPtr);
 }
 
 /*
@@ -2977,6 +3150,23 @@ ProcessStandbyHSFeedbackMessage(void)
 	feedbackEpoch = pq_getmsgint(&reply_message, 4);
 	feedbackCatalogXmin = pq_getmsgint(&reply_message, 4);
 	feedbackCatalogEpoch = pq_getmsgint(&reply_message, 4);
+
+	/* Validate and install both parts together when the status arrives. */
+	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
+	{
+		pq_getmsgend(&reply_message);
+		if (feedbackHorizons.pending)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROTOCOL_VIOLATION),
+					 errmsg("expected a standby status update after hot standby feedback")));
+		feedbackHorizons.xmin =
+			FullTransactionIdFromEpochAndXid(feedbackEpoch, feedbackXmin);
+		feedbackHorizons.catalogXmin =
+			FullTransactionIdFromEpochAndXid(feedbackCatalogEpoch,
+											 feedbackCatalogXmin);
+		feedbackHorizons.pending = true;
+		return;
+	}
 
 	if (message_level_is_interesting(DEBUG2))
 	{
@@ -3016,7 +3206,7 @@ ProcessStandbyHSFeedbackMessage(void)
 	{
 		MyProc->xmin = InvalidTransactionId;
 		if (MyReplicationSlot != NULL)
-			PhysicalReplicationSlotNewXmin(feedbackXmin, feedbackCatalogXmin);
+			PhysicalReplicationSlotNewXmin(feedbackXmin, feedbackCatalogXmin, false);
 		return;
 	}
 
@@ -3064,7 +3254,7 @@ ProcessStandbyHSFeedbackMessage(void)
 	 * always use the slot mechanism to handle the feedback xmin.
 	 */
 	if (MyReplicationSlot != NULL)	/* XXX: persistency configurable? */
-		PhysicalReplicationSlotNewXmin(feedbackXmin, feedbackCatalogXmin);
+		PhysicalReplicationSlotNewXmin(feedbackXmin, feedbackCatalogXmin, false);
 	else
 	{
 		if (TransactionIdIsNormal(feedbackCatalogXmin)
@@ -4385,11 +4575,12 @@ WalSndWait(uint32 socket_events, long timeout, uint32 wait_event,
 		/*
 		 * Recheck the standby slots tested by NeedToWaitForStandbys() now
 		 * that we're on the waitlist. Otherwise, we could miss a wakeup for a
-		 * standby confirmation that occurred before we joined it. Pass
-		 * LOG_NEVER so we don't duplicate warnings already emitted there.
+		 * standby confirmation that occurred before we joined it.  Suppress
+		 * duplicate warnings, but during shutdown we must still error out if
+		 * a slot became inactive in the meantime.
 		 */
 		Assert(XLogRecPtrIsValid(target_lsn));
-		if (StandbySlotsHaveCaughtup(target_lsn, LOG_NEVER))
+		if (StandbySlotsHaveCaughtup(target_lsn, got_STOPPING ? ERROR : LOG_NEVER))
 		{
 			ConditionVariableCancelSleep();
 			return;
