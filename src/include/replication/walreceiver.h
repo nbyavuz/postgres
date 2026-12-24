@@ -49,6 +49,7 @@ typedef enum
 								 * initialized yet */
 	WALRCV_CONNECTING,			/* connecting to upstream server */
 	WALRCV_STREAMING,			/* walreceiver is streaming */
+	WALRCV_FEEDBACK,			/* reporting replay without receiving WAL */
 	WALRCV_WAITING,				/* stopped streaming, waiting for orders */
 	WALRCV_RESTARTING,			/* asked to restart streaming */
 	WALRCV_STOPPING,			/* requested to stop, but still running */
@@ -71,6 +72,7 @@ typedef struct
 	/* Its current state */
 	WalRcvState walRcvState;
 	ConditionVariable walRcvStoppedCV;
+	bool		feedback_only;	/* also applies while starting or connecting */
 
 	/*
 	 * Its start time (actually, the time at which it was requested to be
@@ -177,6 +179,7 @@ typedef struct
 		struct
 		{
 			TimeLineID	startpointTLI;	/* Starting timeline */
+			bool		feedback_only;	/* Request START_FEEDBACK */
 		}			physical;
 		struct
 		{
@@ -317,7 +320,7 @@ typedef void (*walrcv_readtimelinehistoryfile_fn) (WalReceiverConn *conn,
 /*
  * walrcv_startstreaming_fn
  *
- * Start streaming WAL data from given streaming options.  Returns true
+ * Start streaming WAL or a feedback-only session.  Returns true
  * if the connection has switched successfully to copy-both mode and false
  * if the server received the command and executed it successfully, but
  * didn't switch to copy-mode.
@@ -501,6 +504,7 @@ extern WalRcvState WalRcvGetState(void);
 extern void RequestXLogStreaming(TimeLineID tli, XLogRecPtr recptr,
 								 const char *conninfo, const char *slotname,
 								 bool create_temp_slot);
+extern void RequestWalReceiverFeedback(const char *conninfo, const char *slotname);
 extern XLogRecPtr GetWalRcvFlushRecPtr(XLogRecPtr *latestChunkStart, TimeLineID *receiveTLI);
 extern XLogRecPtr GetWalRcvWriteRecPtr(void);
 extern int	GetReplicationApplyDelay(void);

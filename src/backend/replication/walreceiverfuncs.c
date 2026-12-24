@@ -76,7 +76,7 @@ WalRcvShmemInit(void *arg)
  * has timed out.
  */
 static WalRcvState
-WalRcvGetStateAndCheckTimeout(void)
+WalRcvGetStateAndCheckTimeout(bool *feedback_only)
 {
 	WalRcvData *walrcv = WalRcv;
 	WalRcvState state;
@@ -86,6 +86,8 @@ WalRcvGetStateAndCheckTimeout(void)
 
 	state = walrcv->walRcvState;
 	startTime = walrcv->startTime;
+	if (feedback_only)
+		*feedback_only = walrcv->feedback_only;
 
 	SpinLockRelease(&walrcv->mutex);
 
@@ -123,7 +125,7 @@ WalRcvGetStateAndCheckTimeout(void)
 bool
 WalRcvRunning(void)
 {
-	return WalRcvGetStateAndCheckTimeout() != WALRCV_STOPPED;
+	return WalRcvGetStateAndCheckTimeout(NULL) != WALRCV_STOPPED;
 }
 
 /* Return the state of the walreceiver. */
@@ -147,7 +149,11 @@ WalRcvGetState(void)
 bool
 WalRcvStreaming(void)
 {
-	WalRcvState state = WalRcvGetStateAndCheckTimeout();
+	bool		feedback_only;
+	WalRcvState state = WalRcvGetStateAndCheckTimeout(&feedback_only);
+
+	if (feedback_only)
+		return false;
 
 	return state == WALRCV_STREAMING || state == WALRCV_STARTING ||
 		state == WALRCV_CONNECTING || state == WALRCV_RESTARTING;
@@ -181,6 +187,7 @@ ShutdownWalRcv(void)
 
 		case WALRCV_CONNECTING:
 		case WALRCV_STREAMING:
+		case WALRCV_FEEDBACK:
 		case WALRCV_WAITING:
 		case WALRCV_RESTARTING:
 			walrcv->walRcvState = WALRCV_STOPPING;
@@ -210,6 +217,47 @@ ShutdownWalRcv(void)
 		ConditionVariableSleep(&walrcv->walRcvStoppedCV,
 							   WAIT_EVENT_WAL_RECEIVER_EXIT);
 	ConditionVariableCancelSleep();
+}
+
+/*
+ * Set up a new WAL receiver under WalRcv->mutex.  A waiting receiver
+ * reuses its existing connection and must keep its sanitized conninfo.
+ */
+static void
+WalRcvPrepareStart(const char *conninfo, bool feedback_only, pg_time_t now)
+{
+	WalRcvData *walrcv = WalRcv;
+
+	Assert(walrcv->walRcvState == WALRCV_STOPPED);
+	walrcv->walRcvState = WALRCV_STARTING;
+	walrcv->feedback_only = feedback_only;
+	walrcv->startTime = now;
+	if (conninfo != NULL)
+		strlcpy(walrcv->conninfo, conninfo, MAXCONNINFO);
+	else
+		walrcv->conninfo[0] = '\0';
+}
+
+/*
+ * Request a feedback-only WAL receiver.  Leave WAL receipt positions alone:
+ * the receiver gets the replay position and timeline directly from recovery.
+ */
+void
+RequestWalReceiverFeedback(const char *conninfo, const char *slotname)
+{
+	WalRcvData *walrcv = WalRcv;
+	pg_time_t	now = (pg_time_t) time(NULL);
+
+	Assert(conninfo && conninfo[0] != '\0');
+	Assert(slotname && slotname[0] != '\0');
+
+	SpinLockAcquire(&walrcv->mutex);
+	WalRcvPrepareStart(conninfo, true, now);
+	strlcpy(walrcv->slotname, slotname, NAMEDATALEN);
+	walrcv->is_temp_slot = false;
+	SpinLockRelease(&walrcv->mutex);
+
+	SendPostmasterSignal(PMSIGNAL_START_WALRECEIVER);
 }
 
 /*
@@ -266,23 +314,16 @@ RequestXLogStreaming(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,
 		walrcv->is_temp_slot = create_temp_slot;
 	}
 
-	/*
-	 * While waiting for instructions, the WAL receiver uses the same
-	 * connection, so do not clobber the user-visible conninfo already saved.
-	 */
 	if (walrcv->walRcvState == WALRCV_STOPPED)
 	{
 		launch = true;
-		walrcv->walRcvState = WALRCV_STARTING;
-
-		if (conninfo != NULL)
-			strlcpy(walrcv->conninfo, conninfo, MAXCONNINFO);
-		else
-			walrcv->conninfo[0] = '\0';
+		WalRcvPrepareStart(conninfo, false, now);
 	}
 	else
+	{
 		walrcv->walRcvState = WALRCV_RESTARTING;
-	walrcv->startTime = now;
+		walrcv->startTime = now;
+	}
 
 	/*
 	 * If this is the first startup of walreceiver (on this timeline),
@@ -366,6 +407,11 @@ GetReplicationApplyDelay(void)
 	TimestampTz chunkReplayStartTime;
 
 	SpinLockAcquire(&walrcv->mutex);
+	if (walrcv->feedback_only)
+	{
+		SpinLockRelease(&walrcv->mutex);
+		return -1;
+	}
 	receivePtr = walrcv->flushedUpto;
 	SpinLockRelease(&walrcv->mutex);
 

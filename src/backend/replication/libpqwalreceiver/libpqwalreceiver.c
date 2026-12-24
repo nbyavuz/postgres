@@ -50,6 +50,7 @@ struct WalReceiverConn
 	PGconn	   *streamConn;
 	/* Used to remember if the connection is logical or physical */
 	bool		logical;
+	bool		feedback_only;	/* physical connection without WAL delivery */
 	/* Buffer for currently read records */
 	char	   *recvBuf;
 };
@@ -599,7 +600,7 @@ appendQuotedString(StringInfo buf, const char *str, char quote)
 #define appendQuotedLiteral(b, s)		appendQuotedString(b, s, '\'')
 
 /*
- * Start streaming WAL data from given streaming options.
+ * Start streaming WAL or a feedback-only session.
  *
  * Returns true if we switched successfully to copy-both mode. False
  * means the server received the command and executed it successfully, but
@@ -616,12 +617,15 @@ libpqrcv_startstreaming(WalReceiverConn *conn,
 	PGresult   *res;
 
 	Assert(options->logical == conn->logical);
-	Assert(options->slotname || !options->logical);
+	conn->feedback_only = !options->logical &&
+		options->proto.physical.feedback_only;
+	Assert(options->slotname || (!options->logical && !conn->feedback_only));
 
 	initStringInfo(&cmd);
 
 	/* Build the command. */
-	appendStringInfoString(&cmd, "START_REPLICATION");
+	appendStringInfoString(&cmd, conn->feedback_only ?
+						   "START_FEEDBACK" : "START_REPLICATION");
 	if (options->slotname != NULL)
 	{
 		appendStringInfoString(&cmd, " SLOT ");
@@ -631,7 +635,8 @@ libpqrcv_startstreaming(WalReceiverConn *conn,
 	if (options->logical)
 		appendStringInfoString(&cmd, " LOGICAL");
 
-	appendStringInfo(&cmd, " %X/%08X", LSN_FORMAT_ARGS(options->startpoint));
+	if (!conn->feedback_only)
+		appendStringInfo(&cmd, " %X/%08X", LSN_FORMAT_ARGS(options->startpoint));
 
 	/*
 	 * Additional options are different depending on if we are doing logical
@@ -694,9 +699,19 @@ libpqrcv_startstreaming(WalReceiverConn *conn,
 	else if (PQresultStatus(res) != PGRES_COPY_BOTH)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 conn->feedback_only ?
+				 errmsg("could not start feedback: %s",
+						pchomp(PQerrorMessage(conn->streamConn))) :
 				 errmsg("could not start WAL streaming: %s",
 						pchomp(PQerrorMessage(conn->streamConn)))));
 	PQclear(res);
+
+	/* Never let a stalled feedback connection hold up recovery shutdown. */
+	if (conn->feedback_only && PQsetnonblocking(conn->streamConn, 1) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("could not set replication connection to nonblocking mode: %s",
+						pchomp(PQerrorMessage(conn->streamConn)))));
 	return true;
 }
 
@@ -866,6 +881,9 @@ libpqrcv_receive(WalReceiverConn *conn, char **buffer,
 		if (PQconsumeInput(conn->streamConn) == 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_CONNECTION_FAILURE),
+					 conn->feedback_only ?
+					 errmsg("could not receive data from feedback connection: %s",
+							pchomp(PQerrorMessage(conn->streamConn))) :
 					 errmsg("could not receive data from WAL stream: %s",
 							pchomp(PQerrorMessage(conn->streamConn)))));
 
@@ -878,15 +896,25 @@ libpqrcv_receive(WalReceiverConn *conn, char **buffer,
 			return 0;
 		}
 	}
+
 	if (rawlen == -1)			/* end-of-streaming or error */
 	{
 		PGresult   *res;
+
+		/*
+		 * Feedback connections are never reused.  Report any available error,
+		 * but don't wait for more results when the server ends COPY.
+		 */
+		if (conn->feedback_only && PQisBusy(conn->streamConn))
+			return -1;
 
 		res = libpqsrv_get_result(conn->streamConn,
 								  WAIT_EVENT_LIBPQWALRECEIVER_RECEIVE);
 		if (PQresultStatus(res) == PGRES_COMMAND_OK)
 		{
 			PQclear(res);
+			if (conn->feedback_only)
+				return -1;
 
 			/* Verify that there are no more results. */
 			res = libpqsrv_get_result(conn->streamConn,
@@ -916,15 +944,14 @@ libpqrcv_receive(WalReceiverConn *conn, char **buffer,
 			PQclear(res);
 			return -1;
 		}
-		else
-			ereport(ERROR,
-					(errcode(ERRCODE_PROTOCOL_VIOLATION),
-					 errmsg("could not receive data from WAL stream: %s",
-							pchomp(PQerrorMessage(conn->streamConn)))));
+		PQclear(res);
 	}
-	if (rawlen < -1)
+	if (rawlen < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 conn->feedback_only ?
+				 errmsg("could not receive data from feedback connection: %s",
+						pchomp(PQerrorMessage(conn->streamConn))) :
 				 errmsg("could not receive data from WAL stream: %s",
 						pchomp(PQerrorMessage(conn->streamConn)))));
 
@@ -941,10 +968,24 @@ libpqrcv_receive(WalReceiverConn *conn, char **buffer,
 static void
 libpqrcv_send(WalReceiverConn *conn, const char *buffer, int nbytes)
 {
-	if (PQputCopyData(conn->streamConn, buffer, nbytes) <= 0 ||
-		PQflush(conn->streamConn))
+	int			rc = PQputCopyData(conn->streamConn, buffer, nbytes);
+
+	if (rc > 0)
+	{
+		rc = PQflush(conn->streamConn);
+		if (rc == 0)
+			return;
+	}
+	if (conn->feedback_only && rc >= 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("could not send feedback to upstream server without blocking")));
+	else
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 conn->feedback_only ?
+				 errmsg("could not send feedback to upstream server: %s",
+						pchomp(PQerrorMessage(conn->streamConn))) :
 				 errmsg("could not send data to WAL stream: %s",
 						pchomp(PQerrorMessage(conn->streamConn)))));
 }
