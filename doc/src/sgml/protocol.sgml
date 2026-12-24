@@ -1458,7 +1458,8 @@ SELCT 1/0;<!-- this typo is intentional -->
     There is another Copy-related mode called copy-both, which allows
     high-speed bulk data transfer to <emphasis>and</emphasis> from the server.
     Copy-both mode is initiated when a backend in walsender mode
-    executes a <command>START_REPLICATION</command> statement.  The
+    executes a <command>START_REPLICATION</command> or
+    <command>START_FEEDBACK</command> statement.  The
     backend sends a CopyBothResponse message to the frontend.  Both
     the backend and the frontend may then send CopyData messages
     until either end sends a CopyDone message. After the client
@@ -2196,8 +2197,9 @@ SELCT 1/0;<!-- this typo is intentional -->
    <literal>replication</literal> parameter instructs the backend to go into
    logical replication walsender mode, connecting to the database specified in
    the <literal>dbname</literal> parameter.  In logical replication walsender
-   mode, the replication commands shown below as well as normal SQL commands can
-   be issued.
+   mode, the replication commands shown below (except
+   <literal>START_FEEDBACK</literal>) as well as normal SQL commands can be
+   issued.
   </para>
 
   <para>
@@ -3010,6 +3012,49 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
        </varlistentry>
 
       </variablelist>
+     </listitem>
+    </varlistentry>
+
+    <varlistentry id="protocol-replication-start-feedback">
+     <term><literal>START_FEEDBACK SLOT</literal> <replaceable class="parameter">slot_name</replaceable> <literal>TIMELINE</literal> <replaceable class="parameter">tli</replaceable>
+      <indexterm><primary>START_FEEDBACK</primary></indexterm>
+     </term>
+     <listitem>
+      <para>
+       Starts a feedback-only session for a standby that obtains WAL from
+       another source, such as a WAL archive.  This command requires a physical
+       replication connection (<literal>replication=true</literal>) and an
+       existing, persistent physical replication slot that has reserved WAL.
+       The slot must be valid and unused.  The specified timeline must be the
+       server's current timeline or an ancestor of it.
+      </para>
+
+      <para>
+       The server acquires the slot and responds with CopyBothResponse.
+       It sends only primary keepalive messages, with the WAL location set to
+       zero, and never sends WAL data.  The client sends standby status updates
+       as described for <literal>START_REPLICATION</literal>, with both the
+       write and flush locations set to zero.  The applied location is the end
+       of the last record replayed on the specified timeline.  It must not be
+       ahead of the server's flush location or, if the server is in recovery,
+       its replay location.  Start a new session to report replay on another
+       timeline.
+      </para>
+
+      <para>
+       The server reports the applied location in
+       <structfield>pg_stat_replication.replay_lsn</structfield>.
+       These updates do not advance the slot or acknowledge synchronous
+       commits.  The connection uses one of the
+       <xref linkend="guc-max-wal-senders"/> slots.
+      </para>
+
+      <para>
+       To end the session, the client sends CopyDone.  The server responds
+       with CopyDone, releases the slot, and sends two CommandComplete messages,
+       one for COPY and one for <literal>START_FEEDBACK</literal>.
+       The connection is then ready for another command.
+      </para>
      </listitem>
     </varlistentry>
 

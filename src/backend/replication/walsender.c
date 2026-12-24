@@ -184,6 +184,9 @@ static TimeLineID sendTimeLineNextTLI = 0;
 static bool sendTimeLineIsHistoric = false;
 static XLogRecPtr sendTimeLineValidUpto = InvalidXLogRecPtr;
 
+/* Range of WAL for which a START_FEEDBACK client can report replay. */
+static TimeLineHistoryEntry feedbackTimeLine;
+
 /*
  * How far have we sent WAL already? This is also advertised in
  * MyWalSnd->sentPtr.  (Actually, this is the next WAL location to send.)
@@ -285,6 +288,7 @@ static void WalSndLastCycleHandler(SIGNAL_ARGS);
 /* Prototypes for private functions */
 typedef void (*WalSndSendDataCallback) (void);
 static void WalSndLoop(WalSndSendDataCallback send_data);
+static void WalSndResetProgress(WalSnd *walsnd);
 static void InitWalSenderSlot(void);
 static void WalSndKill(int code, Datum arg);
 pg_noreturn static void WalSndShutdown(void);
@@ -301,6 +305,7 @@ static void CreateReplicationSlot(CreateReplicationSlotCmd *cmd);
 static void DropReplicationSlot(DropReplicationSlotCmd *cmd);
 static void StartReplication(StartReplicationCmd *cmd);
 static void StartLogicalReplication(StartReplicationCmd *cmd);
+static void StartFeedback(StartFeedbackCmd *cmd);
 static void ProcessStandbyMessage(void);
 static void ProcessStandbyReplyMessage(void);
 static void ProcessStandbyHSFeedbackMessage(void);
@@ -1097,6 +1102,123 @@ StartReplication(StartReplicationCmd *cmd)
 }
 
 /*
+ * Remember the part of this server's history on the requested timeline.
+ * Check both bounds because the client reports the end of a replayed
+ * record.  START_REPLICATION allows a segment-aligned start point that
+ * precedes the start of the timeline.
+ */
+static void
+SetFeedbackTimeLine(TimeLineID tli, TimeLineID currentTLI)
+{
+	List	   *history = readTimeLineHistory(currentTLI);
+
+	foreach_ptr(TimeLineHistoryEntry, entry, history)
+	{
+		if (entry->tli == tli)
+		{
+			feedbackTimeLine = *entry;
+			list_free_deep(history);
+			return;
+		}
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+			 errmsg("requested timeline %u is not in this server's history", tli)));
+}
+
+/*
+ * Check the slot before acquiring it, so a rejected request doesn't reset
+ * inactive_since.  Hold the allocation lock across both operations to keep
+ * the slot from being dropped and recreated under the same name.  We must
+ * not wait for an active slot while holding this lock.
+ */
+static void
+AcquireFeedbackSlot(const char *name)
+{
+	ReplicationSlot *slot;
+
+	LWLockAcquire(ReplicationSlotAllocationLock, LW_SHARED);
+	slot = SearchNamedReplicationSlot(name, false);
+	if (slot)
+	{
+		bool		logical;
+		bool		persistent;
+		bool		unreserved;
+
+		SpinLockAcquire(&slot->mutex);
+		logical = SlotIsLogical(slot);
+		persistent = slot->data.persistency == RS_PERSISTENT;
+		unreserved = slot->data.invalidated == RS_INVAL_NONE &&
+			!XLogRecPtrIsValid(slot->data.restart_lsn);
+		SpinLockRelease(&slot->mutex);
+
+		if (logical)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot use %s with a logical replication slot",
+							"START_FEEDBACK")));
+		if (!persistent)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot use %s with a temporary replication slot",
+							"START_FEEDBACK")));
+		if (unreserved)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("replication slot \"%s\" has not reserved WAL", name)));
+	}
+
+	/* Also checks for a missing, active or invalidated slot. */
+	ReplicationSlotAcquire(name, true, true);
+	LWLockRelease(ReplicationSlotAllocationLock);
+}
+
+/* Handle START_FEEDBACK on a physical replication connection. */
+static void
+StartFeedback(StartFeedbackCmd *cmd)
+{
+	TimeLineID	currentTLI;
+	QueryCompletion qc;
+
+	if (MyDatabaseId != InvalidOid)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("%s requires a physical replication connection",
+						"START_FEEDBACK")));
+
+	if (RecoveryInProgress())
+		(void) GetXLogReplayRecPtr(&currentTLI);
+	else
+		currentTLI = GetWALInsertionTimeLine();
+	SetFeedbackTimeLine(cmd->timeline, currentTLI);
+	AcquireFeedbackSlot(cmd->slotname);
+
+	/* A previous command on this connection might have streamed WAL. */
+	streamingDoneSending = streamingDoneReceiving = false;
+	sentPtr = InvalidXLogRecPtr;
+	MyProc->xmin = InvalidTransactionId;
+	SpinLockAcquire(&MyWalSnd->mutex);
+	WalSndResetProgress(MyWalSnd);
+	MyWalSnd->state = WALSNDSTATE_FEEDBACK;
+	SpinLockRelease(&MyWalSnd->mutex);
+
+	SendCopyBothResponse();
+
+	replication_active = true;
+	WalSndLoop(NULL);
+	replication_active = false;
+	if (got_STOPPING)
+		proc_exit(0);
+	WalSndSetState(WALSNDSTATE_STARTUP);
+	ReplicationSlotRelease();
+
+	/* libpqrcv_endstreaming expects a separate completion for COPY. */
+	SetQueryCompletion(&qc, CMDTAG_COPY, 0);
+	EndCommand(&qc, DestRemote, false);
+}
+
+/*
  * XLogReaderRoutine->page_read callback for logical decoding contexts, as a
  * walsender process.
  *
@@ -1712,6 +1834,11 @@ WalSndHandleConfigReload(void)
 
 	ConfigReloadPending = false;
 	ProcessConfigFile(PGC_SIGHUP);
+
+	/* Feedback-only connections never participate in synchronous commit. */
+	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
+		return;
+
 	SyncRepInitConfig();
 
 	/*
@@ -2314,6 +2441,14 @@ exec_replication_command(const char *cmd_string)
 				break;
 			}
 
+		case T_StartFeedbackCmd:
+			cmdtag = "START_FEEDBACK";
+			set_ps_display(cmdtag);
+			PreventInTransactionBlock(true, cmdtag);
+			StartFeedback((StartFeedbackCmd *) cmd_node);
+			EndReplicationCommand(cmdtag);
+			break;
+
 		case T_TimeLineHistoryCmd:
 			cmdtag = "TIMELINE_HISTORY";
 			set_ps_display(cmdtag);
@@ -2425,6 +2560,19 @@ ProcessRepliesIfAny(void)
 				break;
 		}
 
+		/*
+		 * A feedback-only sender has no shutdown checkpoint to send.  Let
+		 * HandleWalSndInitStopping() interrupt a blocking read in case the
+		 * client stalls partway through a message.  Recheck the flags after
+		 * clearing replication_active so we can't miss a shutdown request.
+		 */
+		if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
+		{
+			replication_active = false;
+			if (got_STOPPING || got_SIGUSR2)
+				WalSndShutdown();
+		}
+
 		/* Read the message contents */
 		resetStringInfo(&reply_message);
 		if (pq_getmessage(&reply_message, maxmsglen))
@@ -2434,6 +2582,9 @@ ProcessRepliesIfAny(void)
 					 errmsg("unexpected EOF on standby connection")));
 			proc_exit(0);
 		}
+
+		if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
+			replication_active = true;
 
 		/* ... and process it */
 		switch (firstchar)
@@ -2498,6 +2649,13 @@ ProcessStandbyMessage(void)
 	 */
 	msgtype = pq_getmsgbyte(&reply_message);
 
+	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK &&
+		msgtype != PqReplMsg_StandbyStatusUpdate)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROTOCOL_VIOLATION),
+				 errmsg("unexpected message type \"%c\" during %s",
+						msgtype, "START_FEEDBACK")));
+
 	switch (msgtype)
 	{
 		case PqReplMsg_StandbyStatusUpdate:
@@ -2554,6 +2712,50 @@ PhysicalConfirmReceivedLocation(XLogRecPtr lsn)
 }
 
 /*
+ * A feedback-only standby can report completed replay, but cannot confirm
+ * receipt of WAL or release synchronous commit waiters.
+ */
+static void
+ProcessFeedbackReply(XLogRecPtr applyPtr, TimestampTz replyTime,
+					 bool replyRequested)
+{
+	TimeLineID	currentTLI;
+	XLogRecPtr	limit;
+
+	/* A cascading sender may have received WAL it hasn't replayed yet. */
+	if (RecoveryInProgress())
+		limit = GetXLogReplayRecPtr(&currentTLI);
+	else
+		limit = GetFlushRecPtr(&currentTLI);
+
+	/* Promotion or a timeline switch can make our timeline historic. */
+	if (currentTLI != feedbackTimeLine.tli &&
+		!XLogRecPtrIsValid(feedbackTimeLine.end))
+		SetFeedbackTimeLine(feedbackTimeLine.tli, currentTLI);
+
+	/* The byte preceding the reported position must be on this timeline. */
+	if (applyPtr <= feedbackTimeLine.begin ||
+		(XLogRecPtrIsValid(feedbackTimeLine.end) && applyPtr > feedbackTimeLine.end))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("replay position %X/%08X is not on timeline %u",
+						LSN_FORMAT_ARGS(applyPtr), feedbackTimeLine.tli)));
+	if (applyPtr > limit)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("replay position %X/%08X is ahead of this server's WAL position %X/%08X",
+						LSN_FORMAT_ARGS(applyPtr), LSN_FORMAT_ARGS(limit))));
+
+	SpinLockAcquire(&MyWalSnd->mutex);
+	MyWalSnd->apply = applyPtr;
+	MyWalSnd->replyTime = replyTime;
+	SpinLockRelease(&MyWalSnd->mutex);
+
+	if (replyRequested)
+		WalSndKeepalive(false, InvalidXLogRecPtr);
+}
+
+/*
  * Regular reply from standby advising of WAL locations on standby server.
  */
 static void
@@ -2580,6 +2782,18 @@ ProcessStandbyReplyMessage(void)
 	applyPtr = pq_getmsgint64(&reply_message);
 	replyTime = pq_getmsgint64(&reply_message);
 	replyRequested = pq_getmsgbyte(&reply_message);
+
+	if (MyWalSnd->state == WALSNDSTATE_FEEDBACK)
+	{
+		pq_getmsgend(&reply_message);
+		if (XLogRecPtrIsValid(writePtr) || XLogRecPtrIsValid(flushPtr))
+			ereport(ERROR,
+					(errcode(ERRCODE_PROTOCOL_VIOLATION),
+					 errmsg("write and flush positions must be zero during %s",
+							"START_FEEDBACK")));
+		ProcessFeedbackReply(applyPtr, replyTime, replyRequested);
+		return;
+	}
 
 	if (message_level_is_interesting(DEBUG2))
 	{
@@ -3081,7 +3295,10 @@ WalSndCheckShutdownTimeout(void)
 		WalSndDoneImmediate();
 }
 
-/* Main loop of walsender process that streams the WAL over Copy messages. */
+/*
+ * Main COPY loop.  A NULL send_data callback means we only receive feedback
+ * and exchange keepalives.
+ */
 static void
 WalSndLoop(WalSndSendDataCallback send_data)
 {
@@ -3105,6 +3322,10 @@ WalSndLoop(WalSndSendDataCallback send_data)
 
 		CHECK_FOR_INTERRUPTS();
 
+		/* Feedback-only sessions need not wait for the shutdown checkpoint. */
+		if (send_data == NULL && (got_STOPPING || got_SIGUSR2))
+			WalSndShutdown();
+
 		/* Process any requests or signals received recently */
 		WalSndHandleConfigReload();
 
@@ -3126,7 +3347,7 @@ WalSndLoop(WalSndSendDataCallback send_data)
 		 * again until we've flushed it ... but we'd better assume we are not
 		 * caught up.
 		 */
-		if (!pq_is_send_pending())
+		if (send_data != NULL && !pq_is_send_pending())
 			send_data();
 		else
 			WalSndCaughtUp = false;
@@ -3182,13 +3403,14 @@ WalSndLoop(WalSndSendDataCallback send_data)
 		 * Block if we have unsent data.  XXX For logical replication, let
 		 * WalSndWaitForWal() handle any other blocking; idle receivers need
 		 * its additional actions.  For physical replication, also block if
-		 * caught up; its send_data does not block.
+		 * caught up; its send_data does not block.  Feedback-only senders
+		 * always wait for input once the output buffer is empty.
 		 *
 		 * The IO statistics are reported in WalSndWaitForWal() for the
 		 * logical WAL senders.
 		 */
-		if ((WalSndCaughtUp && send_data != XLogSendLogical &&
-			 !streamingDoneSending) ||
+		if ((!streamingDoneSending &&
+			 (send_data == NULL || (WalSndCaughtUp && send_data != XLogSendLogical))) ||
 			pq_is_send_pending())
 		{
 			long		sleeptime;
@@ -3226,6 +3448,21 @@ WalSndLoop(WalSndSendDataCallback send_data)
 	}
 }
 
+/* Clear progress from the previous sender or command.  Caller holds mutex. */
+static void
+WalSndResetProgress(WalSnd *walsnd)
+{
+	walsnd->sentPtr = InvalidXLogRecPtr;
+	walsnd->write = InvalidXLogRecPtr;
+	walsnd->flush = InvalidXLogRecPtr;
+	walsnd->apply = InvalidXLogRecPtr;
+	walsnd->writeLag = -1;
+	walsnd->flushLag = -1;
+	walsnd->applyLag = -1;
+	walsnd->sync_standby_priority = 0;
+	walsnd->replyTime = 0;
+}
+
 /* Initialize a per-walsender data structure for this walsender process */
 static void
 InitWalSenderSlot(void)
@@ -3261,16 +3498,8 @@ InitWalSenderSlot(void)
 			 */
 			walsnd->pid = MyProcPid;
 			walsnd->state = WALSNDSTATE_STARTUP;
-			walsnd->sentPtr = InvalidXLogRecPtr;
 			walsnd->needreload = false;
-			walsnd->write = InvalidXLogRecPtr;
-			walsnd->flush = InvalidXLogRecPtr;
-			walsnd->apply = InvalidXLogRecPtr;
-			walsnd->writeLag = -1;
-			walsnd->flushLag = -1;
-			walsnd->applyLag = -1;
-			walsnd->sync_standby_priority = 0;
-			walsnd->replyTime = 0;
+			WalSndResetProgress(walsnd);
 
 			/*
 			 * The kind assignment is done here and not in StartReplication()
@@ -4125,9 +4354,9 @@ WalSndWait(uint32 socket_events, long timeout, uint32 wait_event,
 	 * We use a condition variable to efficiently wake up walsenders in
 	 * WalSndWakeup().
 	 *
-	 * Every walsender prepares to sleep on a shared memory CV. Note that it
-	 * just prepares to sleep on the CV (i.e., adds itself to the CV's
-	 * waitlist), but does not actually wait on the CV (IOW, it never calls
+	 * A streaming walsender prepares to sleep on a shared memory CV. It just
+	 * prepares to sleep on the CV (i.e., adds itself to the CV's waitlist),
+	 * but does not actually wait on the CV (IOW, it never calls
 	 * ConditionVariableSleep()). It still uses WaitEventSetWait() for
 	 * waiting, because we also need to wait for socket events. The processes
 	 * (startup process, walreceiver etc.) wanting to wake up walsenders use
@@ -4166,7 +4395,9 @@ WalSndWait(uint32 socket_events, long timeout, uint32 wait_event,
 			return;
 		}
 	}
-	else if (MyWalSnd->kind == REPLICATION_KIND_PHYSICAL)
+	/* Feedback-only senders have no reason to wake up on WAL flush. */
+	else if (MyWalSnd->kind == REPLICATION_KIND_PHYSICAL &&
+			 MyWalSnd->state != WALSNDSTATE_FEEDBACK)
 	{
 		ConditionVariablePrepareToSleep(&WalSndCtl->wal_flush_cv);
 
@@ -4348,6 +4579,8 @@ WalSndGetStateString(WalSndState state)
 			return "catchup";
 		case WALSNDSTATE_STREAMING:
 			return "streaming";
+		case WALSNDSTATE_FEEDBACK:
+			return "feedback";
 		case WALSNDSTATE_STOPPING:
 			return "stopping";
 	}

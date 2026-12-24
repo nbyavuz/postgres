@@ -130,6 +130,7 @@ READ_REPLICATION_SLOT	{ return K_READ_REPLICATION_SLOT; }
 SHOW		{ return K_SHOW; }
 TIMELINE			{ return K_TIMELINE; }
 START_REPLICATION	{ return K_START_REPLICATION; }
+START_FEEDBACK		{ return K_START_FEEDBACK; }
 CREATE_REPLICATION_SLOT		{ return K_CREATE_REPLICATION_SLOT; }
 DROP_REPLICATION_SLOT		{ return K_DROP_REPLICATION_SLOT; }
 ALTER_REPLICATION_SLOT		{ return K_ALTER_REPLICATION_SLOT; }
@@ -149,7 +150,14 @@ UPLOAD_MANIFEST		{ return K_UPLOAD_MANIFEST; }
 {space}+		{ /* do nothing */ }
 
 {digit}+		{
-					yylval->uintval = strtoul(yytext, NULL, 10);
+					uint64		val = strtou64(yytext, NULL, 10);
+
+					/* A wrapped timeline ID could select a different history. */
+					if (val > PG_UINT32_MAX)
+						ereport(ERROR,
+								(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+								 errmsg("integer out of range")));
+					yylval->uintval = (uint32) val;
 					return UCONST;
 				}
 
@@ -308,6 +316,7 @@ replication_scanner_is_replication_command(yyscan_t yyscanner)
 		case K_IDENTIFY_SYSTEM:
 		case K_BASE_BACKUP:
 		case K_START_REPLICATION:
+		case K_START_FEEDBACK:
 		case K_CREATE_REPLICATION_SLOT:
 		case K_DROP_REPLICATION_SLOT:
 		case K_ALTER_REPLICATION_SLOT:
