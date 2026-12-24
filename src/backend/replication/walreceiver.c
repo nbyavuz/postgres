@@ -75,6 +75,7 @@
 #include "replication/walreceiver.h"
 #include "replication/walsender.h"
 #include "storage/ipc.h"
+#include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/procsignal.h"
@@ -88,11 +89,8 @@
 #include "utils/wait_event.h"
 
 
-/*
- * GUC variables.  (Other variables that affect walreceiver are in xlog.c
- * because they're passed down from the startup process, for better
- * synchronization.)
- */
+/* GUC variables */
+int			wal_receiver_mode = WAL_RECEIVER_NORMAL;
 int			wal_receiver_status_interval;
 int			wal_receiver_timeout;
 bool		hot_standby_feedback;
@@ -239,7 +237,16 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	/* Fetch information required to connect */
 	feedback_only = walrcv->feedback_only;
 	walrcv->ready_to_display = false;
-	strlcpy(conninfo, walrcv->conninfo, MAXCONNINFO);
+
+	/*
+	 * Streaming must use the settings supplied with the start position.
+	 * Feedback has no such position.  Use the settings inherited from the
+	 * postmaster so retries see reloads even while startup is blocked.
+	 */
+	if (feedback_only)
+		strlcpy(walrcv->slotname, PrimarySlotName, NAMEDATALEN);
+	else
+		strlcpy(conninfo, walrcv->conninfo, MAXCONNINFO);
 	strlcpy(slotname, walrcv->slotname, NAMEDATALEN);
 	is_temp_slot = walrcv->is_temp_slot;
 	startpoint = walrcv->receiveStart;
@@ -250,7 +257,6 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	 * RequestXLogStreaming messed up.
 	 */
 	Assert(!is_temp_slot || (slotname[0] == '\0'));
-	Assert(!feedback_only || slotname[0] != '\0');
 
 	/* In feedback mode, wait for a keepalive to supply message times. */
 	now = feedback_only ? 0 : GetCurrentTimestamp();
@@ -299,13 +305,16 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	walrcv->ready_to_display = true;
 	SpinLockRelease(&walrcv->mutex);
 
-	if (feedback_only && (wal_receiver_status_interval <= 0 ||
+	/* Settings can change during process startup on EXEC_BACKEND builds. */
+	if (feedback_only && (wal_receiver_status_interval == 0 ||
+						  PrimaryConnInfo[0] == '\0' || slotname[0] == '\0' ||
 						  !HotStandbyActive() || PromoteIsTriggered()))
 		proc_exit(0);
 
 	/* Establish the connection to the primary */
 	appname = cluster_name[0] ? cluster_name : "walreceiver";
-	wrconn = walrcv_connect(conninfo, true, false, false, appname, &err);
+	wrconn = walrcv_connect(feedback_only ? PrimaryConnInfo : conninfo,
+							true, false, false, appname, &err);
 	if (!wrconn)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONNECTION_FAILURE),
@@ -1023,13 +1032,14 @@ WalRcvFetchTimeLineHistoryFiles(TimeLineID first, TimeLineID last)
 }
 
 /*
- * Mark us as STOPPED in shared memory at exit.
+ * Mark us as stopped, or queue another feedback attempt, at exit.
  */
 static void
 WalRcvDie(int code, Datum arg)
 {
 	WalRcvData *walrcv = WalRcv;
 	TimeLineID *startpointTLI_p = (TimeLineID *) DatumGetPointer(arg);
+	bool		retry = startpointTLI_p == NULL && !PromoteIsTriggered();
 
 	if (startpointTLI_p != NULL)
 	{
@@ -1057,20 +1067,33 @@ WalRcvDie(int code, Datum arg)
 		   walrcv->walRcvState == WALRCV_WAITING ||
 		   walrcv->walRcvState == WALRCV_STOPPING);
 	Assert(walrcv->pid == MyProcPid);
-	walrcv->walRcvState = WALRCV_STOPPED;
 	walrcv->pid = 0;
 	walrcv->procno = INVALID_PROC_NUMBER;
 	walrcv->ready_to_display = false;
+
+	/*
+	 * Only startup can cancel a feedback request.  Even if we saw a zero
+	 * status interval, startup might see only a later reload that enables
+	 * reporting again.  Leave the request pending and let the postmaster
+	 * check its current settings before launching a replacement.
+	 */
+	if (walrcv->walRcvState == WALRCV_STOPPING)
+		retry = false;
+	walrcv->walRcvState = retry ? WALRCV_STARTING : WALRCV_STOPPED;
 	SpinLockRelease(&walrcv->mutex);
 
-	ConditionVariableBroadcast(&walrcv->walRcvStoppedCV);
+	if (retry)
+		SendPostmasterSignal(PMSIGNAL_RETRY_WALRECEIVER);
+	else
+		ConditionVariableBroadcast(&walrcv->walRcvStoppedCV);
 
 	/* Terminate the connection gracefully. */
 	if (wrconn != NULL)
 		walrcv_disconnect(wrconn);
 
-	/* Wake up the startup process to notice promptly that we're gone */
-	WakeupRecovery();
+	/* Only streaming recovery waits for the receiver. */
+	if (startpointTLI_p != NULL)
+		WakeupRecovery();
 }
 
 /*

@@ -396,6 +396,8 @@
                                         # -1 allows indefinite delay
 #wal_receiver_create_temp_slot = off    # create temp slot if primary_slot_name
                                         # is not set
+#wal_receiver_mode = normal             # normal or feedback_only
+                                        # (change requires restart)
 #wal_receiver_status_interval = 10s     # send replies at least this often
                                         # 0 disables
 #hot_standby_feedback = off             # send info from standby to prevent

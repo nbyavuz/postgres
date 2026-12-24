@@ -108,6 +108,7 @@
 #include "postmaster/walsummarizer.h"
 #include "replication/logicallauncher.h"
 #include "replication/slotsync.h"
+#include "replication/walreceiver.h"
 #include "replication/walsender.h"
 #include "storage/aio_subsys.h"
 #include "storage/fd.h"
@@ -382,6 +383,7 @@ static bool avlauncher_needs_signal = false;
 
 /* received START_WALRECEIVER signal */
 static bool WalReceiverRequested = false;
+static TimestampTz WalReceiverRetryAt = 0;
 
 /* set when there's a worker that needs to be started up */
 static bool StartWorkerNeeded = true;
@@ -1590,6 +1592,10 @@ DetermineSleepTime(void)
 	/* Time of next maybe_start_io_workers() call, or 0 for none. */
 	next_wakeup = maybe_start_io_workers_scheduled_at();
 
+	if (WalReceiverRetryAt != 0 && WalReceiverPMChild == NULL &&
+		(next_wakeup == 0 || WalReceiverRetryAt < next_wakeup))
+		next_wakeup = WalReceiverRetryAt;
+
 	/* Ignore bgworkers during shutdown. */
 	if (StartWorkerNeeded && Shutdown == NoShutdown)
 		return 0;
@@ -2016,6 +2022,25 @@ handle_pm_reload_request_signal(SIGNAL_ARGS)
 }
 
 /*
+ * A fresh request supersedes any scheduled retry.  Keep the request pending
+ * if feedback is disabled or its connection settings are incomplete.  Warn
+ * here rather than on every pass through the postmaster's main loop.
+ */
+static void
+RequestWalReceiverStart(void)
+{
+	WalReceiverRetryAt = 0;
+	WalReceiverRequested = true;
+
+	if (wal_receiver_mode == WAL_RECEIVER_FEEDBACK_ONLY &&
+		wal_receiver_status_interval > 0 &&
+		(PrimaryConnInfo[0] == '\0' || PrimarySlotName[0] == '\0'))
+		ereport(WARNING,
+				(errmsg("cannot start feedback-only WAL receiver because \"%s\" is not set",
+						PrimaryConnInfo[0] == '\0' ? "primary_conninfo" : "primary_slot_name")));
+}
+
+/*
  * Re-read config files, and tell children to do same.
  */
 static void
@@ -2028,9 +2053,42 @@ process_pm_reload_request(void)
 
 	if (Shutdown <= SmartShutdown)
 	{
+		char	   *old_conninfo = NULL;
+		char	   *old_slotname = NULL;
+
+		/*
+		 * The postmaster starts feedback receivers independently of startup.
+		 * Check for changes here so that a delayed reload in startup cannot
+		 * kill a replacement that already has the new settings.
+		 */
+		if (wal_receiver_mode == WAL_RECEIVER_FEEDBACK_ONLY && WalReceiverPMChild)
+		{
+			old_conninfo = pstrdup(PrimaryConnInfo);
+			old_slotname = pstrdup(PrimarySlotName);
+		}
+
 		ereport(LOG,
 				(errmsg("received SIGHUP, reloading configuration files")));
 		ProcessConfigFile(PGC_SIGHUP);
+
+		if (old_conninfo != NULL)
+		{
+			/* SIGTERM also interrupts a blocked connection attempt. */
+			if (wal_receiver_status_interval == 0 ||
+				strcmp(old_conninfo, PrimaryConnInfo) != 0 ||
+				strcmp(old_slotname, PrimarySlotName) != 0)
+			{
+				signal_child(WalReceiverPMChild, SIGTERM);
+				WalReceiverRequested = true;
+			}
+			pfree(old_conninfo);
+			pfree(old_slotname);
+		}
+
+		/* The reload may have corrected a failed feedback connection. */
+		if (WalReceiverRetryAt != 0 || WalReceiverRequested)
+			RequestWalReceiverStart();
+
 		SignalChildren(SIGHUP, btmask_all_except(B_DEAD_END_BACKEND));
 
 		/* Reload authentication config files too */
@@ -3334,6 +3392,14 @@ UpdatePMState(PMState newState)
 {
 	elog(DEBUG1, "updating PMState from %s to %s",
 		 pmstate_name(pmState), pmstate_name(newState));
+
+	/* A disabled feedback request can outlive its last receiver. */
+	if (pmState == PM_HOT_STANDBY && newState != PM_HOT_STANDBY &&
+		wal_receiver_mode == WAL_RECEIVER_FEEDBACK_ONLY)
+	{
+		WalReceiverRetryAt = 0;
+		WalReceiverRequested = false;
+	}
 	pmState = newState;
 }
 
@@ -3424,6 +3490,13 @@ LaunchMissingBackgroundProcesses(void)
 		ValidateSlotSyncParams(LOG) && SlotSyncWorkerCanRestart())
 		SlotSyncWorkerPMChild = StartChildProcess(B_SLOTSYNC_WORKER);
 
+	/* Retry feedback even if startup is paused or inside restore_command. */
+	if (WalReceiverRetryAt != 0 && GetCurrentTimestamp() >= WalReceiverRetryAt)
+	{
+		WalReceiverRetryAt = 0;
+		WalReceiverRequested = true;
+	}
+
 	/*
 	 * If we need to start a WAL receiver, try to do that now
 	 *
@@ -3435,8 +3508,14 @@ LaunchMissingBackgroundProcesses(void)
 	 * risk launching an extra walreceiver than to miss launching one we need.
 	 * (The walreceiver code has logic to recognize that it should go away if
 	 * not needed.)
+	 *
+	 * Keep a feedback request pending while reporting is disabled.  A reload
+	 * can enable it again before startup processes either change.
 	 */
-	if (WalReceiverRequested)
+	if (WalReceiverRequested &&
+		(wal_receiver_mode != WAL_RECEIVER_FEEDBACK_ONLY ||
+		 (pmState == PM_HOT_STANDBY && wal_receiver_status_interval > 0 &&
+		  PrimaryConnInfo[0] != '\0' && PrimarySlotName[0] != '\0')))
 	{
 		if (WalReceiverPMChild == NULL &&
 			(pmState == PM_STARTUP || pmState == PM_RECOVERY ||
@@ -3875,11 +3954,14 @@ process_pm_pmsignal(void)
 		StartAutovacuumWorker();
 	}
 
+	if (CheckPostmasterSignal(PMSIGNAL_RETRY_WALRECEIVER) &&
+		pmState == PM_HOT_STANDBY && Shutdown <= SmartShutdown &&
+		!WalReceiverRequested)
+		WalReceiverRetryAt = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+														 wal_retrieve_retry_interval);
+
 	if (CheckPostmasterSignal(PMSIGNAL_START_WALRECEIVER))
-	{
-		/* Startup Process wants us to start the walreceiver process. */
-		WalReceiverRequested = true;
-	}
+		RequestWalReceiverStart();
 
 	if (CheckPostmasterSignal(PMSIGNAL_XLOG_IS_SHUTDOWN))
 	{

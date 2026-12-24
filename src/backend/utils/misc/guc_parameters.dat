@@ -3546,6 +3546,13 @@
   boot_val => 'false',
 },
 
+{ name => 'wal_receiver_mode', type => 'enum', context => 'PGC_POSTMASTER', group => 'REPLICATION_STANDBY',
+  short_desc => 'Sets whether the WAL receiver streams WAL or only sends feedback.',
+  variable => 'wal_receiver_mode',
+  boot_val => 'WAL_RECEIVER_NORMAL',
+  options => 'wal_receiver_mode_options',
+},
+
 { name => 'wal_receiver_status_interval', type => 'int', context => 'PGC_SIGHUP', group => 'REPLICATION_STANDBY',
   short_desc => 'Sets the maximum interval between WAL receiver status reports to the sending server.',
   flags => 'GUC_UNIT_S',
