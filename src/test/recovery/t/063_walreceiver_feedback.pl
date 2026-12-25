@@ -307,13 +307,14 @@ ok(!$local->log_contains(qr/timed out waiting for shutdown request/),
 
 # Changing modes needs a restart.  The running standby must still only use
 # the archive, including after a connection failure.
+my $mode_offset = -s $standby->logfile;
 $standby->append_conf('postgresql.conf', 'wal_receiver_mode = normal');
 $standby->reload;
-$standby->poll_query_until(
-	'postgres', q{
-	SELECT pending_restart AND setting = 'feedback_only'
-	FROM pg_settings WHERE name = 'wal_receiver_mode'}
-) or die 'mode changed on reload';
+$standby->wait_for_log(
+	qr/parameter "wal_receiver_mode" cannot be changed without restarting the server/,
+	$mode_offset);
+is($standby->safe_psql('postgres', 'SHOW wal_receiver_mode'),
+	'feedback_only', 'the mode does not change on reload');
 $standby->append_conf('postgresql.conf', 'wal_receiver_mode = feedback_only');
 $standby->reload;
 
