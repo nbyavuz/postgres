@@ -28,6 +28,10 @@ $primary->safe_psql(
 	INSERT INTO test_data VALUES (1);
 	SELECT pg_create_logical_replication_slot('physical_slot', 'pgoutput');
 });
+my $use_injection_points = $ENV{enable_injection_points} eq 'yes'
+  && $primary->check_extension('injection_points');
+$primary->safe_psql('postgres', 'CREATE EXTENSION injection_points')
+  if $use_injection_points;
 $primary->backup('backup');
 my $offset = -s $primary->logfile;
 my $standby = PostgreSQL::Test::Cluster->new('standby');
@@ -273,6 +277,60 @@ archive_and_confirm();
 is( $primary->safe_psql('postgres', "SELECT catalog_xmin $physical"),
 	$saved,
 	'feedback protects the local catalog horizon after slot synchronization');
+
+# Interrupt a synchronization just before it applies the restart_lsn and
+# catalog_xmin candidates from the first of two standby snapshot records.  The
+# next synchronization copies the primary's newer state.  The old candidates
+# must not move the slot backwards after that.
+SKIP:
+{
+	skip 'Injection points not supported by this build', 3
+	  unless $use_injection_points;
+
+	my $point = 'logical-slot-advance-before-confirm';
+	my $state =
+	  "SELECT restart_lsn, catalog_xmin, confirmed_flush_lsn $logical";
+	my $log_snapshot = q{
+		SELECT pg_current_xact_id();
+		SELECT pg_log_standby_snapshot();
+	};
+	my $advance = q{
+		SELECT count(*) FROM pg_logical_slot_get_changes('failover_slot', '%s', NULL)};
+	my $sync = 'SELECT pg_sync_replication_slots()';
+
+	$primary->safe_psql('postgres', $log_snapshot) for 1 .. 2;
+	my $end = $primary->lsn('insert');
+	archive_and_confirm();
+	$primary->safe_psql('postgres', sprintf($advance, $end));
+	$standby->safe_psql('postgres',
+		"SELECT injection_points_attach('$point', 'error')");
+	my (undef, undef, $error) = $standby->psql('postgres', $sync);
+	like(
+		$error,
+		qr/error triggered for injection point $point/,
+		'interrupt a synchronization before it applies its candidates');
+	$standby->safe_psql('postgres',
+		"SELECT injection_points_detach('$point')");
+
+	# Decoding the same WAL again moves the primary slot to the second record.
+	# The standby has a serialized snapshot there, so it copies that state.
+	$primary->safe_psql('postgres', sprintf($advance, $end));
+	$standby->safe_psql('postgres', $sync,
+		timeout => $PostgreSQL::Test::Utils::timeout_default);
+	is( $standby->safe_psql('postgres', $state),
+		$primary->safe_psql('postgres', $state),
+		'the next synchronization copies the newer state');
+
+	$primary->safe_psql('postgres', $log_snapshot);
+	$end = $primary->lsn('insert');
+	archive_and_confirm();
+	$primary->safe_psql('postgres', sprintf($advance, $end));
+	$standby->safe_psql('postgres', $sync,
+		timeout => $PostgreSQL::Test::Utils::timeout_default);
+	is( $standby->safe_psql('postgres', $state),
+		$primary->safe_psql('postgres', $state),
+		'old candidates do not move the synchronized slot backwards');
+}
 
 # Let the slot sync worker catch up, then promote with one unconsumed row.
 $primary->safe_psql(

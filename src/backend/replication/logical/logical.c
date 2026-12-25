@@ -2320,6 +2320,8 @@ LogicalSlotAdvanceAndCheckSnapState(XLogRecPtr moveto,
 
 		if (XLogRecPtrIsValid(ctx->reader->EndRecPtr))
 		{
+			INJECTION_POINT("logical-slot-advance-before-confirm", NULL);
+
 			LogicalConfirmReceivedLocation(moveto);
 
 			/*
