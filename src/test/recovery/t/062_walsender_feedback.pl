@@ -333,24 +333,17 @@ is($primary->safe_psql('postgres', $slot_state),
 $sock = connect_replication($primary);
 
 # A standby can need older rows than before, for example if it restarts from
-# an earlier position or a cascading standby connects to it.  VACUUM may have
-# removed them already, so a horizon must not move back past what is still
-# protected.  Here only the logical slot protects older rows, and only those
-# in catalogs.
-my $logical_xmin = $primary->safe_psql(
-	'postgres', q{
-	SELECT catalog_xmin FROM pg_replication_slots
-	WHERE slot_name = 'logical_slot'});
-cmp_ok($logical_xmin, '<', $catalog_xmin,
-	'the logical slot protects older catalog rows');
+# an earlier position or a cascading standby connects to it.  Protect whatever
+# VACUUM has not removed yet.
 start_feedback($sock, $start);
 send_horizons($sock, $xmin, $catalog_xmin);
 report_replay($sock, $older_lsn);
-send_horizons($sock, $logical_xmin - 1, $logical_xmin - 1);
+my ($older_xmin, $older_catalog_xmin) = ($xmin - 1, $catalog_xmin - 1);
+send_horizons($sock, $older_xmin, $older_catalog_xmin);
 report_replay($sock, $older_lsn);
-$protected = "$lsn|$xmin|$logical_xmin";
+$protected = "$lsn|$older_xmin|$older_catalog_xmin";
 is($primary->safe_psql('postgres', $slot_state),
-	$protected, 'horizons move back only as far as rows are protected');
+	$protected, 'both horizons move back as requested');
 
 # The older horizon must survive a crash even without a checkpoint.
 send_message($sock, 'X', '');

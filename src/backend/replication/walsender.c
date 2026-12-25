@@ -2899,8 +2899,8 @@ ProcessStandbyReplyMessage(void)
 /*
  * Update a physical slot's horizons.  Ignore a horizon that would move
  * backwards, unless the caller holds the locks needed to install it safely.
- * In that case, the caller decides how far back it can move, and we always
- * recompute the global horizons.
+ * In that case, install both values as they are and always recompute the
+ * global horizons.
  */
 static void
 PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin,
@@ -3047,11 +3047,12 @@ ConfirmFeedback(XLogRecPtr applyPtr, bool inRecovery)
 
 		/*
 		 * On a standby, GetOldestSafeDecodingTransactionId() starts a new
-		 * synchronized slot at the oldest of nextXid and both slot horizons.
-		 * GetReplicationHorizons() includes the data slot horizon in xmin,
-		 * which is at most latestCompletedXid + 1.  Thus the older of xmin
-		 * and catalog_xmin protects a slot created after the sample too. We
-		 * need a valid xmin even if there is no catalog_xmin yet.
+		 * synchronized slot at the oldest of nextXid and the horizons of the
+		 * other logical slots.  GetReplicationHorizons() includes the data
+		 * slot horizon in xmin, which is at most latestCompletedXid + 1.  So
+		 * the older of xmin and catalog_xmin protects a slot created after
+		 * the sample too.  We need a valid xmin even if there is no
+		 * catalog_xmin yet.
 		 */
 		xmin = ValidateFeedbackXid(feedbackHorizons.xmin, nextXid, inRecovery);
 		if (FullTransactionIdIsValid(feedbackHorizons.catalogXmin))
@@ -3061,8 +3062,9 @@ ConfirmFeedback(XLogRecPtr applyPtr, bool inRecovery)
 		/*
 		 * A standby can need older rows than it last reported.  It might have
 		 * restarted from an earlier position, or a cascading standby with an
-		 * older snapshot might have connected to it.  If only xmin was set,
-		 * it was the catalog horizon too.
+		 * older snapshot might have connected to it.  VACUUM may have removed
+		 * some of these rows already, but we can keep the rest.  If only xmin
+		 * was set, it was the catalog horizon too.
 		 */
 		if (!TransactionIdIsValid(prevCatalogXmin))
 			prevCatalogXmin = slot->data.xmin;
@@ -3086,31 +3088,7 @@ ConfirmFeedback(XLogRecPtr applyPtr, bool inRecovery)
 	{
 		LWLockAcquire(ReplicationSlotControlLock, LW_EXCLUSIVE);
 		LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
-
-		/*
-		 * VACUUM may already have removed rows that the standby now needs.
-		 * New logical slots trust our horizons, so an older one must not
-		 * claim to protect such rows.  Move back only as far as rows are
-		 * still protected, for example by another slot.  The current horizons
-		 * of this slot count too, so this never moves them forward.
-		 */
-		if (movesBack)
-		{
-			TransactionId safeXid;
-
-			safeXid = GetOldestSafeDecodingTransactionId(false);
-			if (TransactionIdPrecedes(xmin, safeXid))
-				xmin = safeXid;
-
-			safeXid = GetOldestSafeDecodingTransactionId(true);
-			if (TransactionIdIsValid(catalogXmin) &&
-				TransactionIdPrecedes(catalogXmin, safeXid))
-				catalogXmin = safeXid;
-		}
-
-		if (!feedbackHorizons.established ||
-			xmin != slot->data.xmin || catalogXmin != slot->data.catalog_xmin)
-			PhysicalReplicationSlotNewXmin(xmin, catalogXmin, true);
+		PhysicalReplicationSlotNewXmin(xmin, catalogXmin, true);
 		LWLockRelease(ProcArrayLock);
 		LWLockRelease(ReplicationSlotControlLock);
 		ReplicationSlotSave();

@@ -3078,8 +3078,7 @@ psql "dbname=postgres replication=database" -c "IDENTIFY_SYSTEM;"
       <para>
        A report can ask for an older horizon than before, for example if the
        standby restarts from an earlier position.  The server then moves the
-       horizon back only as far as the older rows are still protected, for
-       example by another replication slot.
+       slot's horizon back as requested.
        With hot standby feedback disabled, send zero for both
        transaction IDs in each pair to release any previously held horizons.
        This is rejected if the physical slot is listed in
