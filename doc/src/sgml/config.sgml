@@ -5579,8 +5579,17 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
        <para>
         Setting <xref linkend="guc-wal-receiver-status-interval"/> to zero
         disables the feedback-only connection.  The standby continues to
-        use the same WAL sources.  A feedback-only connection cannot
-        acknowledge synchronous commits.
+        use the same WAL sources.  The physical slot keeps its last
+        <structfield>xmin</structfield> and
+        <structfield>catalog_xmin</structfield>, which can prevent the removal
+        of dead rows.  To release them, first disable
+        <xref linkend="guc-hot-standby-feedback"/> and reload the
+        configuration.  Wait until both columns are null in
+        <link linkend="view-pg-replication-slots"><structname>pg_replication_slots</structname></link>
+        on the sending server.  Then set the interval to zero.
+       </para>
+       <para>
+        A feedback-only connection cannot acknowledge synchronous commits.
        </para>
       </listitem>
      </varlistentry>
@@ -5610,7 +5619,8 @@ ANY <replaceable class="parameter">num_sync</replaceable> ( <replaceable class="
        <literal>remote_apply</literal>.
        Thus, the apply position may lag slightly behind the true position.
        In <literal>feedback_only</literal> mode, only the applied location is
-       reported, and zero disables the connection.
+       reported, and zero disables the connection (see
+       <xref linkend="guc-wal-receiver-mode"/>).
        If this value is specified without units, it is taken as seconds.
        The default value is 10 seconds. This parameter can only be set in
        the <filename>postgresql.conf</filename> file or on the server
