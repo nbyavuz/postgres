@@ -2914,8 +2914,11 @@ PhysicalReplicationSlotNewXmin(TransactionId feedbackXmin,
 	MyProc->xmin = InvalidTransactionId;
 
 	/*
-	 * Physical replication updates both values together.  START_FEEDBACK
-	 * saves the initial horizons before confirming replay to logical senders.
+	 * For physical replication we don't need the interlock provided by xmin
+	 * and effective_xmin since the consequences of a missed increase are
+	 * limited to query cancellations, so set both at once.  START_FEEDBACK
+	 * needs a new or older horizon on disk before it confirms replay to
+	 * logical senders.  ConfirmFeedback() takes care of that.
 	 */
 	if (already_locked ||
 		!TransactionIdIsNormal(slot->data.xmin) ||
