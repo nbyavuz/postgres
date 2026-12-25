@@ -500,6 +500,8 @@ CreateInitDecodingContext(const char *plugin,
 		SpinLockRelease(&slot->mutex);
 	}
 
+	INJECTION_POINT("logical-slot-create-before-xmin", NULL);
+
 	/* ----
 	 * This is a bit tricky: We need to determine a safe xmin horizon to start
 	 * decoding from, to avoid starting from a running xacts record referring

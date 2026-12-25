@@ -316,6 +316,91 @@ like(
 	qr/data\[text\]:'(?:1234567890){2000}'/,
 	'oid8 TOAST value past 2^32 is decoded in full');
 
+# A new logical slot must not rely on hot standby feedback.  A standby that is
+# behind can ask for row versions that VACUUM has already removed.  Stop the
+# slot creation after it has logged the running transactions.  Remove a row
+# version that a snapshot from that point would need.  Then let a paused
+# standby send its first feedback.
+SKIP:
+{
+	skip 'Injection points not supported by this build', 2
+	  if $ENV{enable_injection_points} ne 'yes';
+	skip 'Extension injection_points not installed', 2
+	  unless $node_primary->check_extension('injection_points');
+
+	$node_primary->append_conf('postgresql.conf', 'autovacuum = off');
+	$node_primary->reload;
+	$node_primary->safe_psql(
+		'postgres', q{
+		CREATE EXTENSION injection_points;
+		CREATE TABLE feedback_test (id int PRIMARY KEY, data text);
+		INSERT INTO feedback_test VALUES (1, 'old'), (2, 'other');
+		SELECT pg_create_physical_replication_slot('standby_slot');
+	});
+	$node_primary->backup('feedback_backup');
+
+	my $node_standby = PostgreSQL::Test::Cluster->new('standby');
+	$node_standby->init_from_backup($node_primary, 'feedback_backup',
+		has_streaming => 1);
+	$node_standby->append_conf('postgresql.conf',
+		"primary_slot_name = 'standby_slot'");
+	$node_standby->start;
+	$node_primary->wait_for_replay_catchup($node_standby);
+	$node_standby->safe_psql('postgres', 'SELECT pg_wal_replay_pause()');
+	$node_standby->poll_query_until('postgres',
+		"SELECT pg_get_wal_replay_pause_state() = 'paused'")
+	  or die 'standby did not pause replay';
+
+	my $point = 'logical-slot-create-before-xmin';
+	$node_primary->safe_psql('postgres',
+		"SELECT injection_points_attach('$point', 'wait')");
+	my $walsender =
+	  $node_primary->background_psql('postgres', replication => 'database');
+	$walsender->query_until(
+		qr/started/, q(\echo started
+CREATE_REPLICATION_SLOT exported TEMPORARY LOGICAL test_decoding (SNAPSHOT 'export');
+));
+	$node_primary->wait_for_event('walsender', $point);
+
+	my $xid = $node_primary->safe_psql(
+		'postgres', q{
+		BEGIN;
+		SELECT pg_current_xact_id();
+		UPDATE feedback_test SET data = 'new' WHERE id = 1;
+		COMMIT;
+	});
+	$node_primary->safe_psql('postgres', 'VACUUM feedback_test');
+	$node_standby->append_conf('postgresql.conf',
+		'hot_standby_feedback = on');
+	$node_standby->reload;
+	ok( $node_primary->poll_query_until(
+			'postgres', qq{
+			SELECT xmin::text::bigint <= $xid FROM pg_replication_slots
+			WHERE slot_name = 'standby_slot'}),
+		'standby asks for the removed row version');
+
+	$node_primary->safe_psql('postgres',
+		"SELECT injection_points_detach('$point')");
+	$node_primary->safe_psql('postgres',
+		"SELECT injection_points_wakeup('$point')");
+	my $output = $walsender->query_until(qr/test_decoding/, '');
+	my ($snapshot) = $output =~ /\|([0-9A-F]+-[0-9A-F]+-[0-9]+)\|/;
+
+	# Use an index scan.  VACUUM may have marked the page all-visible, and then
+	# a sequential scan would not check the rows against the snapshot.
+	is( $node_primary->safe_psql(
+			'postgres', qq{
+			BEGIN ISOLATION LEVEL REPEATABLE READ;
+			SET TRANSACTION SNAPSHOT '$snapshot';
+			SET LOCAL enable_seqscan = off;
+			SELECT id, data FROM feedback_test ORDER BY id;
+			COMMIT;}),
+		"1|new\n2|other",
+		'exported snapshot does not miss a row');
+	$walsender->quit;
+	$node_standby->stop;
+}
+
 # done with the node
 $node_primary->stop;
 

@@ -100,6 +100,13 @@ typedef struct ProcArrayStruct
 	/* oldest catalog xmin of any replication slot */
 	TransactionId replication_slot_catalog_xmin;
 
+	/*
+	 * The same, but only for logical slots.  New logical slots can start from
+	 * these, see GetOldestSafeDecodingTransactionId().
+	 */
+	TransactionId logical_slot_xmin;
+	TransactionId logical_slot_catalog_xmin;
+
 	/* indexes into allProcs[], has PROCARRAY_MAXPROCS entries */
 	int			pgprocnos[FLEXIBLE_ARRAY_MEMBER];
 } ProcArrayStruct;
@@ -446,6 +453,8 @@ ProcArrayShmemInit(void *arg)
 	procArray->lastOverflowedXid = InvalidTransactionId;
 	procArray->replication_slot_xmin = InvalidTransactionId;
 	procArray->replication_slot_catalog_xmin = InvalidTransactionId;
+	procArray->logical_slot_xmin = InvalidTransactionId;
+	procArray->logical_slot_catalog_xmin = InvalidTransactionId;
 	TransamVariables->xactCompletionCount = 1;
 
 	allProcs = ProcGlobal->allProcs;
@@ -2928,22 +2937,26 @@ GetOldestSafeDecodingTransactionId(bool catalogOnly)
 	oldestSafeXid = XidFromFullTransactionId(TransamVariables->nextXid);
 
 	/*
-	 * If there's already a slot pegging the xmin horizon, we can start with
-	 * that value, it's guaranteed to be safe since it's computed by this
-	 * routine initially and has been enforced since.  We can always use the
-	 * slot's general xmin horizon, but the catalog horizon is only usable
-	 * when only catalog data is going to be looked at.
+	 * If there's already a logical slot pegging the xmin horizon, we can
+	 * start with that value, it's guaranteed to be safe since it's computed
+	 * by this routine initially and has been enforced since.  We can always
+	 * use the slot's general xmin horizon, but the catalog horizon is only
+	 * usable when only catalog data is going to be looked at.
+	 *
+	 * Physical slots don't count, because their horizons can come from hot
+	 * standby feedback.  A standby can ask for rows that we have already
+	 * removed.
 	 */
-	if (TransactionIdIsValid(procArray->replication_slot_xmin) &&
-		TransactionIdPrecedes(procArray->replication_slot_xmin,
+	if (TransactionIdIsValid(procArray->logical_slot_xmin) &&
+		TransactionIdPrecedes(procArray->logical_slot_xmin,
 							  oldestSafeXid))
-		oldestSafeXid = procArray->replication_slot_xmin;
+		oldestSafeXid = procArray->logical_slot_xmin;
 
 	if (catalogOnly &&
-		TransactionIdIsValid(procArray->replication_slot_catalog_xmin) &&
-		TransactionIdPrecedes(procArray->replication_slot_catalog_xmin,
+		TransactionIdIsValid(procArray->logical_slot_catalog_xmin) &&
+		TransactionIdPrecedes(procArray->logical_slot_catalog_xmin,
 							  oldestSafeXid))
-		oldestSafeXid = procArray->replication_slot_catalog_xmin;
+		oldestSafeXid = procArray->logical_slot_catalog_xmin;
 
 	/*
 	 * If we're not in recovery, we walk over the procarray and collect the
@@ -3965,10 +3978,13 @@ TerminateOtherDBBackends(Oid databaseId)
  *
  * Install limits to future computations of the xmin horizon to prevent vacuum
  * and HOT pruning from removing affected rows still needed by clients with
- * replication slots.
+ * replication slots.  logical_xmin and logical_catalog_xmin cover only logical
+ * slots.  They limit how far back a new logical slot can start.
  */
 void
 ProcArraySetReplicationSlotXmin(TransactionId xmin, TransactionId catalog_xmin,
+								TransactionId logical_xmin,
+								TransactionId logical_catalog_xmin,
 								bool already_locked)
 {
 	Assert(!already_locked || LWLockHeldByMe(ProcArrayLock));
@@ -3978,6 +3994,8 @@ ProcArraySetReplicationSlotXmin(TransactionId xmin, TransactionId catalog_xmin,
 
 	procArray->replication_slot_xmin = xmin;
 	procArray->replication_slot_catalog_xmin = catalog_xmin;
+	procArray->logical_slot_xmin = logical_xmin;
+	procArray->logical_slot_catalog_xmin = logical_catalog_xmin;
 
 	if (!already_locked)
 		LWLockRelease(ProcArrayLock);

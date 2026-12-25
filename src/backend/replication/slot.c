@@ -1221,6 +1221,7 @@ ReplicationSlotPersist(void)
 
 /*
  * Compute the oldest xmin across all slots and store it in the ProcArray.
+ * Also store the oldest xmin across logical slots, for new logical slots.
  *
  * If already_locked is true, both the ReplicationSlotControlLock and the
  * ProcArrayLock have already been acquired exclusively. It is crucial that the
@@ -1234,6 +1235,8 @@ ReplicationSlotsComputeRequiredXmin(bool already_locked)
 	int			i;
 	TransactionId agg_xmin = InvalidTransactionId;
 	TransactionId agg_catalog_xmin = InvalidTransactionId;
+	TransactionId logical_xmin = InvalidTransactionId;
+	TransactionId logical_catalog_xmin = InvalidTransactionId;
 
 	Assert(ReplicationSlotCtl != NULL);
 	Assert(!already_locked ||
@@ -1295,9 +1298,25 @@ ReplicationSlotsComputeRequiredXmin(bool already_locked)
 			(!TransactionIdIsValid(agg_catalog_xmin) ||
 			 TransactionIdPrecedes(effective_catalog_xmin, agg_catalog_xmin)))
 			agg_catalog_xmin = effective_catalog_xmin;
+
+		/* the rest is only for logical slots */
+		if (SlotIsPhysical(s))
+			continue;
+
+		if (TransactionIdIsValid(effective_xmin) &&
+			(!TransactionIdIsValid(logical_xmin) ||
+			 TransactionIdPrecedes(effective_xmin, logical_xmin)))
+			logical_xmin = effective_xmin;
+
+		if (TransactionIdIsValid(effective_catalog_xmin) &&
+			(!TransactionIdIsValid(logical_catalog_xmin) ||
+			 TransactionIdPrecedes(effective_catalog_xmin, logical_catalog_xmin)))
+			logical_catalog_xmin = effective_catalog_xmin;
 	}
 
-	ProcArraySetReplicationSlotXmin(agg_xmin, agg_catalog_xmin, already_locked);
+	ProcArraySetReplicationSlotXmin(agg_xmin, agg_catalog_xmin,
+									logical_xmin, logical_catalog_xmin,
+									already_locked);
 
 	if (!already_locked)
 		LWLockRelease(ReplicationSlotControlLock);
