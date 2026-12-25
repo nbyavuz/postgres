@@ -363,6 +363,41 @@ report_replay($sock, $lsn);
 is($primary->safe_psql('postgres', $slot_state),
 	"$lsn||", 'disabling feedback releases the remaining horizon');
 
+# A logical sender can use a new position as soon as it is set, so both
+# horizons must be in place first.  Stop the sender between the two steps.
+SKIP:
+{
+	skip 'Injection points not supported by this build', 3
+	  if $ENV{enable_injection_points} ne 'yes';
+	skip 'Extension injection_points not installed', 3
+	  unless $primary->check_extension('injection_points');
+
+	my $point = 'confirm-feedback-before-advance';
+	$primary->safe_psql(
+		'postgres', qq{
+		CREATE EXTENSION injection_points;
+		SELECT injection_points_attach('$point', 'wait');
+	});
+	$later_lsn = $primary->lsn('flush');
+	send_horizons($sock, $xmin, $catalog_xmin);
+	send_message($sock, 'd', status_update($later_lsn));
+	$primary->wait_for_event('walsender', $point);
+	is($primary->safe_psql('postgres', $slot_state),
+		"$lsn|$xmin|$catalog_xmin",
+		'both horizons are in place before the position moves');
+	$primary->safe_psql(
+		'postgres', qq{
+		SELECT injection_points_detach('$point');
+		SELECT injection_points_wakeup('$point');
+	});
+	receive_message($sock, 'd');
+	is( $primary->safe_psql('postgres', $slot_state),
+		"$later_lsn|$xmin|$catalog_xmin",
+		'the position moves last');
+	send_horizons($sock, 0, 0);
+	report_replay($sock, $later_lsn);
+}
+
 # Reuse the same connection after COPY completion and after errors.
 reject_message($sock, 'p' . ("\0" x 8), qr/unexpected message type/);
 start_feedback($sock, $start);

@@ -95,6 +95,7 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/injection_point.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/pg_lsn.h"
@@ -3099,6 +3100,8 @@ ConfirmFeedback(XLogRecPtr applyPtr, bool inRecovery)
 	}
 	else if (xmin != slot->data.xmin || catalogXmin != slot->data.catalog_xmin)
 		PhysicalReplicationSlotNewXmin(xmin, catalogXmin, false);
+
+	INJECTION_POINT("confirm-feedback-before-advance", NULL);
 
 	/*
 	 * StandbySlotsHaveCaughtup() can see restart_lsn even before we wake
