@@ -39,6 +39,10 @@ $primary->safe_psql(
 	SELECT pg_create_physical_replication_slot('archive_slot', true);
 	SELECT pg_create_physical_replication_slot('other_slot', true);
 });
+my $use_injection_points = $ENV{enable_injection_points} eq 'yes'
+  && $primary->check_extension('injection_points');
+$primary->safe_psql('postgres', 'CREATE EXTENSION injection_points')
+  if $use_injection_points;
 $primary->backup('backup');
 my $log_offset = -s $primary->logfile;
 
@@ -388,7 +392,20 @@ $standby->poll_query_until('postgres',
   or die 'receiver still running';
 $standby->append_conf('postgresql.conf',
 	"wal_receiver_status_interval = '1s'");
+
+# Let the next receiver fail before it updates the shared memory state.  The
+# postmaster must launch another one without a reload.
+$standby->safe_psql('postgres',
+	"SELECT injection_points_attach('walreceiver-start', 'error')")
+  if $use_injection_points;
 $standby->reload;
+if ($use_injection_points)
+{
+	$standby->wait_for_log(
+		qr/error triggered for injection point walreceiver-start/);
+	$standby->safe_psql('postgres',
+		"SELECT injection_points_detach('walreceiver-start')");
+}
 wait_for_feedback('other_slot');
 $standby->safe_psql('postgres', 'SELECT pg_wal_replay_resume()');
 

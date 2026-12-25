@@ -52,13 +52,14 @@ Each feedback receiver inherits primary_conninfo and primary_slot_name
 from the postmaster.  The postmaster stops the receiver when either setting
 changes or reporting is disabled.  It keeps the request pending until the
 settings allow a new launch.  This avoids losing a restart when startup
-misses a change to wal_receiver_status_interval between reloads.  Startup
-can cancel a pending request or prevent the receiver from retrying on exit.
+misses a change to wal_receiver_status_interval between reloads.
 
-After a timeline change or a connection failure the receiver queues another
-start request.  It asks the postmaster to delay the launch by
+When a feedback receiver exits, for example after a timeline change or a
+connection failure, the postmaster launches another one after
 wal_retrieve_retry_interval.  This works even if startup is paused or
-blocked in restore_command.
+blocked in restore_command.  It also works if the receiver fails before
+it can update the shared memory state.  Startup cancels the request at the
+end of recovery.  A receiver launched after that exits at once.
 
 Walsender IPC
 -------------

@@ -383,6 +383,8 @@ static bool avlauncher_needs_signal = false;
 
 /* received START_WALRECEIVER signal */
 static bool WalReceiverRequested = false;
+
+/* when to launch the next feedback-only WAL receiver, or 0 if not scheduled */
 static TimestampTz WalReceiverRetryAt = 0;
 
 /* set when there's a worker that needs to be started up */
@@ -2520,6 +2522,21 @@ process_pm_child_exit(void)
 			if (!EXIT_STATUS_0(exitstatus) && !EXIT_STATUS_1(exitstatus))
 				HandleChildCrash(pid, exitstatus,
 								 _("WAL receiver process"));
+			else if (wal_receiver_mode == WAL_RECEIVER_FEEDBACK_ONLY &&
+					 pmState == PM_HOT_STANDBY && Shutdown <= SmartShutdown &&
+					 !WalReceiverRequested)
+			{
+				/*
+				 * Schedule the retry here and not in the receiver, which can
+				 * fail before it is able to ask for one.  Startup stops
+				 * feedback at the end of recovery.  A receiver launched after
+				 * that notices it and exits at once, so it is fine to keep
+				 * trying until we leave PM_HOT_STANDBY.
+				 */
+				WalReceiverRetryAt =
+					TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+												wal_retrieve_retry_interval);
+			}
 			continue;
 		}
 
@@ -3953,12 +3970,6 @@ process_pm_pmsignal(void)
 		/* The autovacuum launcher wants us to start a worker process. */
 		StartAutovacuumWorker();
 	}
-
-	if (CheckPostmasterSignal(PMSIGNAL_RETRY_WALRECEIVER) &&
-		pmState == PM_HOT_STANDBY && Shutdown <= SmartShutdown &&
-		!WalReceiverRequested)
-		WalReceiverRetryAt = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
-														 wal_retrieve_retry_interval);
 
 	if (CheckPostmasterSignal(PMSIGNAL_START_WALRECEIVER))
 		RequestWalReceiverStart();

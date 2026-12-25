@@ -77,7 +77,6 @@
 #include "replication/walreceiver.h"
 #include "replication/walsender.h"
 #include "storage/ipc.h"
-#include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/procsignal.h"
@@ -85,6 +84,7 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/guc.h"
+#include "utils/injection_point.h"
 #include "utils/pg_lsn.h"
 #include "utils/ps_status.h"
 #include "utils/timestamp.h"
@@ -188,6 +188,8 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	Assert(startup_data_len == 0);
 
 	AuxiliaryProcessMainCommon();
+
+	INJECTION_POINT("walreceiver-start", NULL);
 
 	/*
 	 * WalRcv should be set up already (if we are a backend, we inherit this
@@ -1035,7 +1037,7 @@ WalRcvFetchTimeLineHistoryFiles(TimeLineID first, TimeLineID last)
 }
 
 /*
- * Mark us as stopped, or queue another feedback attempt, at exit.
+ * Mark us as stopped, or leave the feedback request pending, at exit.
  */
 static void
 WalRcvDie(int code, Datum arg)
@@ -1085,9 +1087,7 @@ WalRcvDie(int code, Datum arg)
 	walrcv->walRcvState = retry ? WALRCV_STARTING : WALRCV_STOPPED;
 	SpinLockRelease(&walrcv->mutex);
 
-	if (retry)
-		SendPostmasterSignal(PMSIGNAL_RETRY_WALRECEIVER);
-	else
+	if (!retry)
 		ConditionVariableBroadcast(&walrcv->walRcvStoppedCV);
 
 	/* Terminate the connection gracefully. */
