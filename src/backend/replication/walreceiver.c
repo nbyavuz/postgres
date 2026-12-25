@@ -23,7 +23,9 @@
  * its connection to the primary. Instead it relies on parameter values
  * that are passed down by the startup process when streaming is requested.
  * This applies, for example, to the replication slot and the connection
- * string to be used for the connection with the primary.
+ * string to be used for the connection with the primary.  START_FEEDBACK has
+ * no start position to keep in step with these values, so the receiver uses
+ * the settings it inherited from the postmaster.
  *
  * If the primary server ends streaming, but doesn't disconnect, walreceiver
  * goes into "waiting" mode, and waits for the startup process to give new
@@ -88,11 +90,7 @@
 #include "utils/wait_event.h"
 
 
-/*
- * GUC variables.  (Other variables that affect walreceiver are in xlog.c
- * because they're passed down from the startup process, for better
- * synchronization.)
- */
+/* GUC variables */
 int			wal_receiver_status_interval;
 int			wal_receiver_timeout;
 bool		hot_standby_feedback;
@@ -239,7 +237,17 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	/* Fetch information required to connect */
 	feedback_only = walrcv->feedback_only;
 	walrcv->ready_to_display = false;
-	strlcpy(conninfo, walrcv->conninfo, MAXCONNINFO);
+
+	/*
+	 * Streaming must use the settings supplied with the start position.
+	 * Feedback has no such position.  Use the settings inherited from the
+	 * postmaster, which are current even if startup is blocked and has not
+	 * seen a reload yet.
+	 */
+	if (feedback_only)
+		strlcpy(walrcv->slotname, PrimarySlotName, NAMEDATALEN);
+	else
+		strlcpy(conninfo, walrcv->conninfo, MAXCONNINFO);
 	strlcpy(slotname, walrcv->slotname, NAMEDATALEN);
 	is_temp_slot = walrcv->is_temp_slot;
 	startpoint = walrcv->receiveStart;
@@ -250,7 +258,6 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	 * RequestXLogStreaming messed up.
 	 */
 	Assert(!is_temp_slot || (slotname[0] == '\0'));
-	Assert(!feedback_only || slotname[0] != '\0');
 
 	/* In feedback mode, wait for a keepalive to supply message times. */
 	now = feedback_only ? 0 : GetCurrentTimestamp();
@@ -299,13 +306,15 @@ WalReceiverMain(const void *startup_data, size_t startup_data_len)
 	walrcv->ready_to_display = true;
 	SpinLockRelease(&walrcv->mutex);
 
-	if (feedback_only && (wal_receiver_status_interval <= 0 ||
+	if (feedback_only && (wal_receiver_status_interval == 0 ||
+						  PrimaryConnInfo[0] == '\0' || slotname[0] == '\0' ||
 						  !HotStandbyActive() || PromoteIsTriggered()))
 		proc_exit(0);
 
 	/* Establish the connection to the primary */
 	appname = cluster_name[0] ? cluster_name : "walreceiver";
-	wrconn = walrcv_connect(conninfo, true, false, false, appname, &err);
+	wrconn = walrcv_connect(feedback_only ? PrimaryConnInfo : conninfo,
+							true, false, false, appname, &err);
 	if (!wrconn)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONNECTION_FAILURE),

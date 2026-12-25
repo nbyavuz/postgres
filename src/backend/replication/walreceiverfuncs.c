@@ -241,19 +241,16 @@ WalRcvPrepareStart(const char *conninfo, bool feedback_only, pg_time_t now)
 /*
  * Request a feedback-only WAL receiver.  Leave WAL receipt positions alone:
  * the receiver gets the replay position and timeline directly from recovery.
+ * Each attempt inherits its connection settings from the postmaster.
  */
 void
-RequestWalReceiverFeedback(const char *conninfo, const char *slotname)
+RequestWalReceiverFeedback(void)
 {
 	WalRcvData *walrcv = WalRcv;
 	pg_time_t	now = (pg_time_t) time(NULL);
 
-	Assert(conninfo && conninfo[0] != '\0');
-	Assert(slotname && slotname[0] != '\0');
-
 	SpinLockAcquire(&walrcv->mutex);
-	WalRcvPrepareStart(conninfo, true, now);
-	strlcpy(walrcv->slotname, slotname, NAMEDATALEN);
+	WalRcvPrepareStart(NULL, true, now);
 	walrcv->is_temp_slot = false;
 	SpinLockRelease(&walrcv->mutex);
 
@@ -268,10 +265,8 @@ RequestWalReceiverFeedback(const char *conninfo, const char *slotname)
  * of a replication slot to acquire.  "create_temp_slot" indicates to create
  * a temporary slot when no "slotname" is given.
  *
- * WAL receivers do not directly load GUC parameters used for the connection
- * to the primary, and rely on the values passed down by the caller of this
- * routine instead.  Hence, the addition of any new parameters should happen
- * through this code path.
+ * Streaming receivers use the connection settings supplied with the start
+ * position.  Pass any new streaming parameters through this code path too.
  */
 void
 RequestXLogStreaming(TimeLineID tli, XLogRecPtr recptr, const char *conninfo,

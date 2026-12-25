@@ -36,17 +36,20 @@ Walreceiver sends information about replication progress to the primary server
 whenever it either writes or flushes new WAL, or the specified interval elapses.
 This is used for reporting purpose.
 
-RequestWalReceiverFeedback() starts a receiver for START_FEEDBACK.  It is
-counted by WalRcvRunning(), but WalRcvStreaming() must return false even
-while this receiver is starting or connecting.  The startup process can
-therefore continue restoring WAL from the archive.  Neither the request
-nor the receiver changes the WAL receipt positions in shared memory.
+RequestWalReceiverFeedback() requests a receiver for START_FEEDBACK once
+hot standby is active.  WalRcvRunning() includes pending requests.
+WalRcvStreaming() returns false throughout so startup can continue
+restoring WAL from the archive.  Neither the request nor the receiver
+changes the WAL receipt positions in shared memory.
 
 For each report the receiver samples the completed replay position and
 timeline together, then gets the transaction ID horizons.  It sends the
 horizons first so that the sender can apply them before advancing the
-physical slot.  The receiver exits when replay changes timelines.  A new
-request must start a new session on the new timeline.
+physical slot.  The receiver exits when replay changes timelines, because
+a session covers only one timeline.
+
+Each feedback receiver inherits primary_conninfo and primary_slot_name
+from the postmaster.
 
 Walsender IPC
 -------------
